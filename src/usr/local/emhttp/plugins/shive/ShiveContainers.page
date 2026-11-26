@@ -5,28 +5,28 @@ Markdown="false"
 ---
 <?php require_once '/usr/local/emhttp/plugins/shive/include/head.php'; ?>
 <div class="shive" id="shive-containers">
-  <div class="shive-statusbar"><span id="ctr-msg" class="shive-hint"></span><span class="shive-chips-act"><a class="shive-btn" onclick="Shive.ctr.save()"><i class="fa fa-check"></i> Save</a><a class="shive-btn" onclick="Shive.ctr.load(true)"><i class="fa fa-refresh"></i> Rescan</a></span></div>
+  <div class="shive-statusbar"><span id="ctr-msg" class="shive-hint"></span><span class="shive-chips-act"><a class="shive-btn" onclick="Shive.ctr.save()"><i class="fa fa-check"></i> <?=shive_t('Save')?></a><a class="shive-btn" onclick="Shive.ctr.load(true)"><i class="fa fa-refresh"></i> <?=shive_t('Rescan')?></a></span></div>
   <section class="shive-section">
-    <header class="shive-section-head"><h3><i class="fa fa-sort-amount-asc"></i> Start order</h3><span class="shive-hint">applies to every schedule – a dependency is a property of the containers, not of one schedule</span></header>
-    <p class="shive-hint">Drag containers by their handle into the <b>sequence</b>: after a snapshot they come back up <b>top to bottom</b>, and before it they are stopped in the <b>exact reverse</b> (bottom first). Containers <b>not in the sequence</b> start before it, alphabetically. <b>Wait</b> pauses that many seconds before the next container starts, for a dependency that needs a moment to become ready; it is skipped after the last one. Keyboard: focus a row and use <kbd>Alt</kbd>+<kbd>↑</kbd>/<kbd>↓</kbd>.</p>
+    <header class="shive-section-head"><h3><i class="fa fa-sort-amount-asc"></i> <?=shive_t('Start order')?></h3><span class="shive-hint"><?=shive_t('applies to every schedule – a dependency is a property of the containers, not of one schedule')?></span></header>
+    <p class="shive-hint"><?=shive_t('Drag containers by their handle into the <b>sequence</b>: after a snapshot they come back up <b>top to bottom</b>, and before it they are stopped in the <b>exact reverse</b> (bottom first). Containers <b>not in the sequence</b> start before it, alphabetically. <b>Wait</b> pauses that many seconds before the next container starts, for a dependency that needs a moment to become ready; it is skipped after the last one. Keyboard: focus a row and use <kbd>Alt</kbd>+<kbd>↑</kbd>/<kbd>↓</kbd>.')?></p>
     <div class="shive-order">
       <div class="shive-order-col">
-        <div class="shive-col-head"><span><i class="fa fa-list-ol"></i> Sequence</span><span class="shive-hint"><i class="fa fa-arrow-down"></i> start · <i class="fa fa-arrow-up"></i> stop</span></div>
-        <ol id="ctr-seq" class="shive-dnd shive-seq" data-empty="Drag containers here to give them a fixed position"><li class="shive-hint shive-loading">loading…</li></ol>
+        <div class="shive-col-head"><span><i class="fa fa-list-ol"></i> <?=shive_t('Sequence')?></span><span class="shive-hint"><i class="fa fa-arrow-down"></i> <?=shive_t('start')?> · <i class="fa fa-arrow-up"></i> <?=shive_t('stop')?></span></div>
+        <ol id="ctr-seq" class="shive-dnd shive-seq" data-empty="<?=htmlspecialchars(shive_t('Drag containers here to give them a fixed position'), ENT_QUOTES)?>"><li class="shive-hint shive-loading"><?=shive_t('loading…')?></li></ol>
       </div>
       <div class="shive-order-col">
-        <div class="shive-col-head"><span><i class="fa fa-random"></i> Not in sequence</span><span class="shive-hint">start first, A–Z</span></div>
-        <ul id="ctr-pool" class="shive-dnd shive-pool" data-empty="Every container has a position"></ul>
+        <div class="shive-col-head"><span><i class="fa fa-random"></i> <?=shive_t('Not in sequence')?></span><span class="shive-hint"><?=shive_t('start first, A–Z')?></span></div>
+        <ul id="ctr-pool" class="shive-dnd shive-pool" data-empty="<?=htmlspecialchars(shive_t('Every container has a position'), ENT_QUOTES)?>"></ul>
       </div>
     </div>
   </section>
 
   <section class="shive-section">
-    <header class="shive-section-head"><h3><i class="fa fa-database"></i> Datasets</h3><span class="shive-hint">which containers a schedule stops</span></header>
-    <p class="shive-hint">Auto-discovered from each container's bind mounts (<code>docker inspect</code> → <code>findmnt -T</code> → ZFS dataset). Override where discovery cannot resolve a path (e.g. paths through <code>/mnt/user</code> that do not exist on any pool) or tick <em>ignore</em> for containers that must never be stopped.</p>
+    <header class="shive-section-head"><h3><i class="fa fa-database"></i> <?=shive_t('Datasets')?></h3><span class="shive-hint"><?=shive_t('which containers a schedule stops')?></span></header>
+    <p class="shive-hint"><?=shive_t('Auto-discovered from each container\'s bind mounts (<code>docker inspect</code> → <code>findmnt -T</code> → ZFS dataset). Override where discovery cannot resolve a path (e.g. paths through <code>/mnt/user</code> that do not exist on any pool) or tick <em>ignore</em> for containers that must never be stopped.')?></p>
     <table class="shive-table shive-compact">
-      <thead><tr><th>Container</th><th>Discovered datasets</th><th>Bind mounts</th><th>Override datasets (comma separated)</th><th>Ignore</th></tr></thead>
-      <tbody id="ctr-rows"><tr><td colspan="5">loading…</td></tr></tbody>
+      <thead><tr><th><?=shive_t('Container')?></th><th><?=shive_t('Discovered datasets')?></th><th><?=shive_t('Bind mounts')?></th><th><?=shive_t('Override datasets (comma separated)')?></th><th><?=shive_t('Ignore')?></th></tr></thead>
+      <tbody id="ctr-rows"><tr><td colspan="5"><?=shive_t('loading…')?></td></tr></tbody>
     </table>
     <details id="ctr-missing-wrap" class="shive-sub" style="display:none"><summary id="ctr-missing-sum"></summary>
       <table class="shive-table shive-compact"><tbody id="ctr-missing"></tbody></table></details>

@@ -97,7 +97,7 @@ cmd_remind() {
   local due; due=$($SHIVE_CLI rdx-remind) || return 0
   [ "$(jq 'length' <<<"$due")" -gt 0 ] || return 0
   notify warning "RDX: cartridges waiting to be inserted" \
-    "$(jq -r 'map("\(.label) was last seen \(.days) days ago")|join(", ")' <<<"$due"). Insert them to keep their backups current."
+    "$(jq -r 'map("\(.label) was last seen \(.days) days ago")|join("\n")' <<<"$due")"$'\n'"Insert them to keep their backups current."
   log "reminded: $(jq -r 'map(.label)|join(", ")' <<<"$due")"
 }
 
@@ -113,7 +113,7 @@ active() { jq -c "$@" "$RUN/active.json" > "$RUN/active.tmp" && mv "$RUN/active.
 share_report() { REPORT=$(jq -c --arg k "$1" --argjson v "$2" '.[$k] = ((.[$k] // {}) + $v)' <<<"$REPORT"); }
 
 finalize() {
-  local text pct="" ej=""
+  local text pct="" ej="" hints=""
   trap - EXIT TERM INT
   [ -n "$RSYNC_PID" ] && kill "$RSYNC_PID" 2>/dev/null && wait "$RSYNC_PID" 2>/dev/null
   rdx_forget
@@ -151,13 +151,13 @@ finalize() {
     ok|warning)
       ej="ejected"; [ $EJECTED = 1 ] || ej="not ejected"
       text="$(human "$BYTES_WRITTEN") written in $(( ($(date +%s) - START + 59) / 60 )) min, cartridge ${pct:-?} full, $ej."
-      [ "$STATUS" = warning ] && text="$text $(jq -r '[.[]|select(.level=="warning")|.text]|join(" ")' <<<"$MSGS")"
-      text="$text $(set_hints)"
+      [ "$STATUS" = warning ] && text="$text"$'\n'"$(jq -r '[.[]|select(.level=="warning")|.text]|join("\n")' <<<"$MSGS")"
+      hints=$(set_hints); [ -n "$hints" ] && text="$text"$'\n'"$hints"
       if [ "$STATUS" = warning ]; then notify warning "RDX $LABEL: backup done with warnings" "$text"
       elif [ "${NOTIFY_ON_SUCCESS:-yes}" = yes ]; then notify normal "RDX $LABEL: backup done" "$text"; fi;;
     unknown|retired|array-stopped|skipped) ;;   # notified where it was decided
     *)
-      text="$(jq -r '[.[]|select(.level!="info")|.text]|join(" ")' <<<"$MSGS")"
+      text="$(jq -r '[.[]|select(.level!="info")|.text]|join("\n")' <<<"$MSGS")"
       notify alert "RDX ${LABEL:-cartridge}: $STATUS - the cartridge stays in the drive" "$text";;
   esac
   log "run finished: $STATUS"
@@ -170,7 +170,7 @@ set_hints() {
     .cartridges as $m | [ $m.shares[] | select(.cartridges|index($c)) | .cartridges[] | select(. != $c) ] | unique
     | map($m.cartridges[.] | select(.state=="active"))
     | map(if .last_success == 0 then "\(.label) has no backup yet - please insert it next."
-          else "\(.label): last backup \(((now - .last_success)/86400)|floor) days ago." end) | join(" ")'
+          else "\(.label): last backup \(((now - .last_success)/86400)|floor) days ago." end) | join("\n")'
 }
 
 newest_snapshot() {   # newest shive-<hex>-DDMMYYYY-HHMM snapshot of a dataset

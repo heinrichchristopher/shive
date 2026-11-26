@@ -7,23 +7,23 @@ Markdown="false"
 <div class="shive" id="shive-browser">
   <div class="shive-section">
     <div class="shive-toolbar">
-      <span class="shive-form-l">Location</span>
-      <select id="b-target"><option value="local">this server</option></select>
+      <span class="shive-form-l"><?=shive_t('Location')?></span>
+      <select id="b-target"><option value="local"><?=shive_t('this server')?></option></select>
       <select id="b-dataset" style="min-width:20rem"></select>
-      <label class="shive-check"><input type="checkbox" id="b-all"> all snapshots, not only Shive's</label>
-      <a class="shive-btn" onclick="Shive.br.snaps()"><i class="fa fa-list"></i> List snapshots</a>
+      <label class="shive-check"><input type="checkbox" id="b-all"> <?=shive_t('all snapshots, not only Shive\'s')?></label>
+      <a class="shive-btn" onclick="Shive.br.snaps()"><i class="fa fa-list"></i> <?=shive_t('List snapshots')?></a>
     </div>
-    <p class="shive-hint">★ marks a snapshot as <b>important</b>: retention never deletes it, and it does not occupy a GFS slot. Stored as the ZFS property <span class="shive-mono">shive:important</span> on the snapshot itself.</p>
+    <p class="shive-hint"><?=shive_t('★ marks a snapshot as <b>important</b>: retention never deletes it, and it does not occupy a GFS slot. Stored as the ZFS property <span class="shive-mono">shive:important</span> on the snapshot itself.')?></p>
     <table class="shive-table shive-compact">
-      <thead><tr><th>Keep</th><th>Snapshot</th><th>Schedule</th><th>Created</th><th>Used</th><th>Referenced</th><th></th></tr></thead>
-      <tbody id="b-rows"><tr><td colspan="7" class="shive-hint">select a dataset</td></tr></tbody>
+      <thead><tr><th><?=shive_t('Keep')?></th><th><?=shive_t('Snapshot')?></th><th><?=shive_t('Schedule')?></th><th><?=shive_t('Created')?></th><th><?=shive_t('Used')?></th><th><?=shive_t('Referenced')?></th><th></th></tr></thead>
+      <tbody id="b-rows"><tr><td colspan="7" class="shive-hint"><?=shive_t('select a dataset')?></td></tr></tbody>
     </table>
   </div>
   <div id="b-tree" class="shive-panel" style="display:none">
-    <div class="shive-section-head"><h3>Browse <span id="b-tree-title" class="shive-mono"></span></h3><a class="shive-btn" onclick="Shive.br.restoreDialog('')"><i class="fa fa-undo"></i> Restore this folder…</a><a class="shive-btn" onclick="Shive.br.closeTree()">Close</a></div>
+    <div class="shive-section-head"><h3><?=shive_t('Browse')?> <span id="b-tree-title" class="shive-mono"></span></h3><a class="shive-btn" onclick="Shive.br.restoreDialog('')"><i class="fa fa-undo"></i> <?=shive_t('Restore this folder…')?></a><a class="shive-btn" onclick="Shive.br.closeTree()"><?=shive_t('Close')?></a></div>
     <div id="b-crumbs" class="shive-crumbs"></div>
-    <table class="shive-table shive-compact"><thead><tr><th>Name</th><th>Size</th><th>Modified</th><th></th></tr></thead><tbody id="b-tree-rows"></tbody></table>
+    <table class="shive-table shive-compact"><thead><tr><th><?=shive_t('Name')?></th><th><?=shive_t('Size')?></th><th><?=shive_t('Modified')?></th><th></th></tr></thead><tbody id="b-tree-rows"></tbody></table>
   </div>
-  <div id="b-out" class="shive-panel" style="display:none"><div class="shive-section-head"><h3>Result</h3><a class="shive-ico" title="Close" onclick="$('#b-out').hide()"><i class="fa fa-times"></i></a></div><pre id="b-out-pre" class="shive-log"></pre></div>
+  <div id="b-out" class="shive-panel" style="display:none"><div class="shive-section-head"><h3><?=shive_t('Result')?></h3><a class="shive-ico" title="<?=htmlspecialchars(shive_t('Close'), ENT_QUOTES)?>" onclick="$('#b-out').hide()"><i class="fa fa-times"></i></a></div><pre id="b-out-pre" class="shive-log"></pre></div>
 </div>
 <script>$(function(){ Shive.br.init(); });</script>

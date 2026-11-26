@@ -40,6 +40,8 @@ log() {
   echo "$msg" >&2
   [ -n "${LOG_FILE:-}" ] && echo "$msg" >> "$LOG_FILE"
   logger -t shive -- "${SCHED:+[$SCHED] }$*"
+  # test/run.sh only: collects every message so test/i18n.sh can check that each one translates
+  [ -z "${SHIVE_TEST_CORPUS:-}" ] || printf '%s\n' "$*" >> "$SHIVE_TEST_CORPUS"
 }
 die() { log "FATAL: $*"; exit 1; }
 
@@ -52,9 +54,17 @@ run_cmd() {
 
 # ---- notifications ---------------------------------------------------------
 # notify <normal|warning|alert> <subject> <description> [event]
+# Notifications are read by people: translated when German is active (include/i18n.php decides);
+# everything logged stays English.
+shive_tr() {
+  [ "${SHIVE_LANG:=$($SHIVE_CLI lang 2>/dev/null || echo en)}" = de ] || { printf '%s' "$1"; return 0; }
+  printf '%s' "$1" | $SHIVE_CLI tr 2>/dev/null || printf '%s' "$1"
+}
 notify() {
   local level="$1" subject="$2" desc="$3" event="${4:-Shive}"
   [ -x "$NOTIFY" ] || { log "notify unavailable: $subject - $desc"; return 0; }
+  [ -z "${SHIVE_TEST_CORPUS:-}" ] || printf 'NOTIFY: %s\nNOTIFY: %s\n' "$subject" "$desc" >> "$SHIVE_TEST_CORPUS"
+  subject=$(shive_tr "$subject"); desc=$(shive_tr "$desc")
   "$NOTIFY" -e "$event" -s "$subject" -d "$desc" -i "$level" -l "/Settings/Shive" >/dev/null 2>&1 || true
 }
 

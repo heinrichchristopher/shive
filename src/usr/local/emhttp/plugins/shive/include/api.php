@@ -13,7 +13,7 @@ header('Content-Type: application/json; charset=utf-8');
 $ident = @parse_ini_file('/boot/config/ident.cfg') ?: [];
 date_default_timezone_set($ident['timeZone'] ?? 'UTC');
 
-function reply($v, int $code = 200): never { http_response_code($code); echo json_encode($v, JSON_UNESCAPED_SLASHES); exit; }
+function reply($v, int $code = 200): never { http_response_code($code); echo json_encode(shive_tr_reply($v), JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE); exit; }
 function fail(string $msg, int $code = 400): never { reply(['ok' => false, 'error' => $msg], $code); }
 function script(string $name, array $args, ?int &$rc = null): string {
   return shive_run(SHIVE_SCRIPTS . '/' . $name . ' ' . implode(' ', array_map('escapeshellarg', $args)), $rc);

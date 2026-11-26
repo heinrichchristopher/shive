@@ -65,7 +65,7 @@ bm_check() {
 }
 # Recovery commands in messages must say WHERE to run them - on a remote target, typing them on
 # this server does nothing (or the wrong thing).
-on_target() { [ "$T_TYPE" = ssh ] && echo " on $T_HOST" || echo ""; }
+on_target() { [ "$T_TYPE" = ssh ] && echo " on the target $T_HOST" || echo ""; }
 bm_explain() { # <rc from bm_check> <source dataset> <target dataset>
   case "$1" in
     1) die "cannot continue replication of $2 into $3: the last snapshot sent there - the one this schedule's bookmark points to - no longer exists on the target (deleted there - by hand, with another tool, or via the Delete button - Shive's own retention always keeps the newest snapshot). No other snapshot is shared with the source any more, so there is no incremental base left. Nothing was changed. To recover, reset replication for this target$(on_target): move or destroy $3 (check it first: zfs list -t all -r $3); the next run then sends a full copy." ;;

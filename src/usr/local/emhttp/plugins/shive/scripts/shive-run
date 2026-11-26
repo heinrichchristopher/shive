@@ -100,19 +100,20 @@ finalize() {
   #      moved away below - reading after the mv silently yields empty strings, and an empty
   #      string is != 0, which used to fire a bogus "container resume FAILED" on every run.
   local snap; snap=$(state_get .snapshot)
-  local summary; summary="snapshot ${snap:-n/a}; $(state_get '.sends|to_entries|map("\(.key): \(.value.status)")|join(", ")')"
-  local ctr; ctr=$(state_get '[.containers[]|select(.running)|.name]|join(", ")')
-  [ -n "$ctr" ] && summary="$summary; containers: $ctr"
+  # the description is built from parts that are message formats of their own ("snapshot %s",
+  # "local: %s", "containers: %s", one error per line) - so it can be translated part by part
+  local summary; summary=$(state_get '(["snapshot \($s)"] + (.sends|to_entries|map("\(.key): \(.value.status)"))
+    + ([.containers[]|select(.running)|.name] | if length > 0 then ["containers: " + join(", ")] else [] end)) | join("; ")' --arg s "${snap:-n/a}")
   local nfail; nfail=$(state_get '.resume_failed // [] | length')
-  local errs; errs=$(state_get '.errors|join("; ")'); local warns; warns=$(state_get '.warnings|join("; ")')
+  local errs; errs=$(state_get '.errors|join("\n")'); local warns; warns=$(state_get '.warnings|join("\n")')
   local down; down=$(state_get '(.resume_failed // [])|join(", ")')
   if [ "${nfail:-0}" != 0 ]; then
     notify alert "Shive [$SCHED_NAME]: container resume FAILED" \
-      "Containers still DOWN: $down. Start them manually! $summary" "Shive: container resume FAILED"
+      "Containers still DOWN: $down. Start them manually!"$'\n'"$summary" "Shive: container resume FAILED"
   elif [ "$status" = failed ]; then
-    notify alert "Shive [$SCHED_NAME${SEND_ONLY:+ / $SEND_ONLY send}]: job failed" "$errs. $summary"
+    notify alert "Shive [$SCHED_NAME${SEND_ONLY:+ / $SEND_ONLY send}]: job failed" "$errs"$'\n'"$summary"
   elif [ "$status" = warning ]; then
-    notify warning "Shive [$SCHED_NAME]: completed with warnings" "$warns. $summary"
+    notify warning "Shive [$SCHED_NAME]: completed with warnings" "$warns"$'\n'"$summary"
   elif [ "$NOTIFY_ON_SUCCESS" = yes ] && [ "$(sq "$SCHED_JSON" .notify_success)" = true ]; then
     notify normal "Shive [$SCHED_NAME${SEND_ONLY:+ / $SEND_ONLY send}]: success" "$summary"
   fi

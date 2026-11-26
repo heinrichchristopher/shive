@@ -56,3 +56,12 @@ jitter, not a product defect - the underlying logic for every check that has fla
 deterministic unit test with synthetic timestamps and via isolated repeated reproduction of
 the real end-to-end path. If a run fails, re-run it before assuming a regression; a check
 that fails consistently across several consecutive runs is the one worth investigating.
+
+## Translation
+
+`i18n.sh` (sourced last by `run.sh`) checks the German translation: the language rule, the
+tab-title file in the language pack, German API replies and notifications with English logs, and
+that every message the suite produced has a German form - `run.sh` exports `SHIVE_TEST_CORPUS`,
+which makes `log()` and `notify()` collect them. `i18n-formats.py` extracts every message format of the scripts, which must all have a German
+entry. `i18n.php check` validates the catalog
+(`include/lang/de_DE.json`) on its own; `i18n.php missing` lists texts that still need an entry.

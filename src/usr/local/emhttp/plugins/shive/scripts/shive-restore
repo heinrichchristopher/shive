@@ -86,7 +86,7 @@ cmd_file() {
   local rc=$?
   [ -n "$(jq -r '.staged_id // empty' <<<"$st")" ] && { ID=$(jq -r .staged_id <<<"$st"); cmd_unstage; }
   [ $rc = 0 ] && { log "restored $SNAPSPEC:$REL -> $dest ($MODE)"; notify normal "Shive: restore done" "$REL from $SNAPSPEC -> $dest"; } \
-              || { log "restore FAILED $SNAPSPEC:$REL"; notify alert "Shive: restore FAILED" "$REL from $SNAPSPEC"; }
+              || { log "restore FAILED $SNAPSPEC:$REL"; notify alert "Shive: restore FAILED" "could not restore $REL from $SNAPSPEC"; }
   return $rc
 }
 
@@ -140,7 +140,7 @@ cmd_dataset() {
   local undo="pre-restore snapshot $pre kept"
   [ "$METHOD" = rollback ] && undo="no undo point (rollback destroys newer snapshots and bookmarks); replication of $ds may need a reset"
   [ $rc = 0 ] && notify normal "Shive: dataset restore done" "$ds restored to $snap ($METHOD); $undo" \
-              || notify alert "Shive: dataset restore FAILED" "$ds <- $snap ($METHOD), rc=$rc"
+              || notify alert "Shive: dataset restore FAILED" "$ds could not be restored to $snap ($METHOD), rc=$rc"
   return $rc
 }
 

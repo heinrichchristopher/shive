@@ -1168,3 +1168,54 @@ The layout was checked with headless Chromium against Unraid's real stylesheets 
 test VM) and the regression suite's state, in the white and black themes, including open menus and
 every restore dialog.
 
+## German translation (2026-11-26)
+
+Shive is German when Unraid's display language is German (`[display] locale` in dynamix.cfg
+starts with `de_`) **and** that language pack is installed (`/usr/local/emhttp/languages/<locale>`
+exists); English otherwise. `shive_lang()` in `include/i18n.php` is the only place that decides.
+
+- **English is the source language everywhere.** Code, state files, run summaries and logs stay
+  English. Translation happens on the way out only, so logs stay searchable and a language switch
+  also applies to messages written before it.
+- **One catalog**, `include/lang/de_DE.json`: `{"English": "Deutsch"}`. Placeholders are `%s`
+  and `%d` and are filled in order by our own code - never `sprintf`, because texts like "% full"
+  contain a literal `%`.
+- **GUI text, forward**: `t()` (shive.js, exported as `Shive.util.t`, also used by the dashboard
+  tile, which now loads shive.js) and `shive_t()` in pages. head.php sends the catalog to the
+  browser as `window.SHIVE_I18N` only when German is active. `N()` marks strings that are stored
+  first and translated where shown (status words, phases, settings labels).
+- **Messages, reverse**: bash and PHP keep producing English sentences ("photos: BRAKE - nothing
+  written. …"). `shive_tr()` matches a sentence against the catalog's formats (each turned into an
+  anchored regex, most specific first) and rebuilds it in German; captured values are translated
+  too (they are often messages or lists of them, e.g. "key store: <check>; <check>"). A pattern
+  needs at least 7 characters of literal text, so short GUI formats ("keep %s") never catch
+  unrelated text. API replies run through `shive_tr_reply()` (message-type keys only: `error`,
+  `errors`, `warnings`, `messages`, `msg`, `text`, `reason`, …); `notify()` translates subject and
+  description. To make composite notifications translatable, their descriptions are now built from
+  parts, one message per line ("snapshot %s; local: %s; containers: %s" in shive-run, the RDX
+  summary and reminders); Unraid shows the lines as one paragraph, e-mails get real lines.
+- **Tab titles** are translated by Unraid itself, before any Shive code runs: its `_()` also reads
+  `<pack>/<url-part>.txt`, so for `/Settings/Shive` the file `shive.txt`. Shive writes it from the
+  catalog (keys in Unraid's normalised form, e.g. `Snapshots Restore=…`) at install/boot and on
+  every Shive page view (a pack update wipes the directory), never over a file the pack ships
+  itself (ours start with a marker line), drops Unraid's cached `shive.dot` on change and removes
+  it on uninstall. The pack is unpacked to RAM, so this costs no flash writes. Verified on Unraid
+  7.4.1 with the real German pack: `_('Snapshots & Restore')` → "Snapshots & Wiederherstellung".
+- **Terms** follow the German Unraid pack: Share = Freigabe, Backup = Sicherung, Keyfile =
+  Schlüsseldatei, Refresh = Neu laden; also Schedule = Zeitplan, Cartridge = Kassette, Key store =
+  Schlüsselablage, Keyring = Schlüsselbund, Brake = Bremse.
+- **Checks** (`test/i18n.php`, `test/i18n.sh`): every `t()`/`N()`/`shive_t()` key has an entry;
+  no entry is stale (a message format's literal text must still occur in the code); placeholders
+  and HTML tags match; every format comes back through the reverse matcher as itself; the language
+  rule, the tab-title file, German API replies and notifications, English logs; and every message
+  the whole suite produced (collected through a test-only `SHIVE_TEST_CORPUS` hook in `log()` and
+  `notify()`, plus the state files) has a German form.
+- **Every message format in the scripts** is checked too, not only the ones the suite triggers:
+  `test/i18n-formats.py` extracts the string arguments of `die`, `add_error`, `add_warning`,
+  `msg` and `notify` (interpolations become `%s`), and each must have a German entry - including
+  the long replication errors of shive-send and the internal argument errors. `%s` may match an
+  empty value, so "…for this target%s:" works with and without `on_target()`, which now says
+  " on the target <host>" (a translatable phrase instead of " on <host>").
+- Found on the way: a helper alias of `t` (`t2`) hid a missing key from the extractor - JS calls
+  `t()` directly; a schedule name must never go through `t()` (a name could equal a catalog key).
+

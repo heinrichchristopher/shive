@@ -308,6 +308,13 @@ Dataset oder Container:
 | Snapshot fehlgeschlagen | Alarm |
 | **Container ließ sich nicht neu starten** | Alarm, eigener Ereignisname zum Filtern |
 
+### Sprache
+
+Shive folgt der Anzeigesprache von Unraid: Ist das deutsche Sprachpaket installiert und aktiv,
+erscheinen Reiter, Dashboard-Kachel, alle Meldungen und die Benachrichtigungen auf Deutsch, bei
+jeder anderen Sprache auf Englisch. Logdateien bleiben immer Englisch, damit man sie durchsuchen
+und weitergeben kann.
+
 ---
 
 ## Wie ein Lauf abläuft

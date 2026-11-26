@@ -40,7 +40,11 @@
      rdx-scrub-due <id>             exit 0 when a scrub is due
      rdx-udev-write                 install/remove the trigger rule for the registered dock
      rdx-enable yes|no              RDX master switch (rdx.cfg + udev rule + reminder cron line)
-     rdx-remind                     cartridges due for a "not seen for N days" reminder (JSON) */
+     rdx-remind                     cartridges due for a "not seen for N days" reminder (JSON)
+   Language (include/i18n.php):
+     lang                           "de" or "en" - the one language rule
+     tr                             stdin: English message(s) -> translated (unchanged in English)
+     titles-sync | titles-remove    the tab-title file in the language pack (install/boot/uninstall) */
 declare(strict_types=1);
 require_once __DIR__ . '/config.php';
 require_once __DIR__ . '/zfs.php';
@@ -55,6 +59,10 @@ $cmd = $argv[1] ?? '';
 $out = static fn($v) => print(json_encode($v, JSON_UNESCAPED_SLASHES) . "\n");
 
 switch ($cmd) {
+  case 'lang': echo shive_lang(), "\n"; break;
+  case 'tr': echo shive_tr(rtrim((string)stream_get_contents(STDIN), "\n")), "\n"; break;
+  case 'titles-sync': echo shive_titles_sync(), "\n"; break;
+  case 'titles-remove': shive_titles_remove(); break;
   case 'schedule-get':
     $s = shive_schedule_resolve($argv[2] ?? '');
     if (!$s) { fwrite(STDERR, "schedule not found\n"); exit(1); }
