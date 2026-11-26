@@ -6,14 +6,14 @@ Markdown="false"
 <?php require_once '/usr/local/emhttp/plugins/shive/include/head.php'; ?>
 <div class="shive" id="shive-log">
   <div class="shive-section">
-    <div class="shive-section-head"><h3><i class="fa fa-history"></i> Last runs</h3><a class="shive-ico" title="Refresh" onclick="Shive.log.init()"><i class="fa fa-refresh"></i></a></div>
+    <div class="shive-section-head"><h3><i class="fa fa-history"></i> <?=shive_t('Last runs')?></h3><a class="shive-ico" title="<?=htmlspecialchars(shive_t('Refresh'), ENT_QUOTES)?>" onclick="Shive.log.init()"><i class="fa fa-refresh"></i></a></div>
     <div id="log-history" class="shive-tiles wide"></div>
   </div>
   <div class="shive-section">
     <div class="shive-toolbar">
-      <span class="shive-form-l"><i class="fa fa-file-text-o"></i> Log file</span>
+      <span class="shive-form-l"><i class="fa fa-file-text-o"></i> <?=shive_t('Log file')?></span>
       <select id="log-select" style="min-width:24rem"></select>
-      <a class="shive-btn" onclick="Shive.log.view()"><i class="fa fa-eye"></i> View</a>
+      <a class="shive-btn" onclick="Shive.log.view()"><i class="fa fa-eye"></i> <?=shive_t('View')?></a>
     </div>
     <pre id="log-content" class="shive-log" style="display:none"></pre>
   </div>

@@ -300,6 +300,12 @@ container:
 | Snapshot failed | alert |
 | **Container failed to restart** | alert, with its own event name for filtering |
 
+### Language
+
+Shive follows Unraid's display language: with the German language pack installed and active,
+the tabs, the dashboard tile, all messages and the notifications are German; with any other
+language they are English. Log files always stay English, so they can be searched and shared.
+
 ---
 
 ## How a run works

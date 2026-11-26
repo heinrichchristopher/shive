@@ -99,6 +99,13 @@ All shipped code lives under `src/usr/local/emhttp/plugins/shive/` (mirrors the 
 - Replication base selection: resume token → newest shared snapshot (`-I`) → source bookmark
   `#shive-<hex>-bm-<targetid>` (`-i`, verified by GUID via `bm_check`) → full send if target absent
   → refuse otherwise. Never `receive -F` onto live data.
+- **Every visible string goes through translation**: `t('…')` in JS, `shive_t('…')` in pages and
+  PHP output, `N('…')` for a string stored and translated later; a free-text value (a schedule or
+  share name) never does. Messages stay English where they are produced, stored and logged - they
+  are translated on the way out (`shive_tr_reply()` in api.php's `reply()`, `shive_tr` in
+  `notify()`), by matching them against the formats in `include/lang/de_DE.json`. A new or changed
+  text needs its German entry: `php test/i18n.php missing` lists them, the suite checks the catalog
+  and that every message it produces translates. One language rule: `shive_lang()`.
 - Any value that ends up in a shell command or in the bash-sourced `shive.cfg` is validated
   server-side and quoted (`escapeshellarg`, single-quoted settings).
 

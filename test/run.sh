@@ -6,6 +6,7 @@ set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"; REPO="$(dirname "$HERE")"
 SRC="$REPO/src/usr/local/emhttp/plugins/shive"
 export PATH="$HERE:$PATH"
+export SHIVE_TEST_CORPUS=/tmp/shive-msg-corpus.log; : > "$SHIVE_TEST_CORPUS"   # every logged message, for test/i18n.sh
 PASS=0; FAIL=0
 ok()   { PASS=$((PASS+1)); echo "  PASS  $1"; }
 bad()  { FAIL=$((FAIL+1)); echo "  FAIL  $1"; }
@@ -474,7 +475,7 @@ check "deleting an older one on the target is allowed"      "$S/shive-snapshot d
 # --- recovery hints name the remote host; stuck resume token explains zfs receive -A
 zfs create tank/qcr >/dev/null 2>&1; zfs create tank/qcr/qc >/dev/null 2>&1
 QS=$(zfs list -H -t snapshot -o name -d 1 pin/qc | grep shive- | tail -1)
-check "remote recovery hint says where to run it"           "$S/shive-send --sched $IDR --from $QS --to ssh://root@fakehost:22/tank/qcr/qc 2>&1 | grep -q 'first on fakehost'"
+check "remote recovery hint says where to run it"           "$S/shive-send --sched $IDR --from $QS --to ssh://root@fakehost:22/tank/qcr/qc 2>&1 | grep -q 'first on the target fakehost'"
 python3 -c "import json; s=json.load(open('/tmp/fakezfs.json')); s['ds']['minikeg/qcbk/qc']['token']='1-dead'; json.dump(s,open('/tmp/fakezfs.json','w'))"
 check "stuck resume token explains zfs receive -A"          "$S/shive-send --sched $IDR --from $QS --to local:minikeg/qcbk/qc 2>&1 | grep -q 'zfs receive -A'"
 # --- dry-run shows the orphan sweep
@@ -625,6 +626,10 @@ check "dashboard tile renders"                            "php -r '\$mytiles=[];
 # ---------------------------------------------------------------- RDX module
 # shellcheck source=test/rdx.sh
 source "$HERE/rdx.sh"
+
+# ---------------------------------------------------------------- German translation
+# shellcheck source=test/i18n.sh
+source "$HERE/i18n.sh"
 
 echo; echo "================  $PASS passed, $FAIL failed  ================"
 [ $FAIL = 0 ]

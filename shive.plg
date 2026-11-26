@@ -79,6 +79,8 @@ if [ ! -f /usr/share/zfs/compatibility.d/openzfs-2.1-linux ] &amp;&amp; [ ! -f /
 fi
 # RDX: the udev trigger rule lives in RAM - write it again for the registered dock (if enabled)
 php &emhttp;/include/cli.php rdx-udev-write || true
+# German tab titles: Unraid reads them from the language pack's directory (RAM) - write ours there
+php &emhttp;/include/cli.php titles-sync >/dev/null || true
 # regenerate cron from schedules (idempotent) and run container-resume safety net
 php &emhttp;/include/cli.php cron-write
 &emhttp;/scripts/shive-recover || true
@@ -95,6 +97,8 @@ echo "-----------------------------------------------------------"
 <!-- ================================================================== -->
 <FILE Run="/bin/bash" Method="remove">
 <INLINE>
+# our tab-title file in the language pack (RAM)
+php &emhttp;/include/cli.php titles-remove 2>/dev/null || true
 # RDX: no trigger without the plugin; a running backup is stopped, its finalize closes the cartridge
 rm -f /etc/udev/rules.d/99-shive-rdx.rules; udevadm control --reload-rules 2>/dev/null || true
 pkill -TERM -f "&emhttp;/scripts/shive-rdx-run" 2>/dev/null &amp;&amp; sleep 5

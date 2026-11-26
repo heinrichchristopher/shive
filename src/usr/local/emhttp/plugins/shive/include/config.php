@@ -1,6 +1,7 @@
 <?php
 /* shive – configuration, schedules, cron generation, status aggregation. */
 declare(strict_types=1);
+require_once __DIR__ . '/i18n.php';
 
 const SHIVE_PLG     = '/boot/config/plugins/shive';
 const SHIVE_VAR     = '/var/local/shive';
@@ -464,7 +465,7 @@ function shive_status_rebuild(): array {
       }
       $iv = shive_interval_seconds($s);
       if ($s['enabled'] && $iv && strtotime($last['finished'] ?? '1970-01-01') < $now - 2 * $iv) { if ($rank[$h] < $rank['warning']) $h = 'warning'; $msgs[] = 'overdue'; }
-      foreach ($last['sends'] ?? [] as $loc => $snd) if (($snd['status'] ?? '') !== 'ok') $msgs[] = "$loc send " . ($snd['status'] ?? '?');
+      foreach ($last['sends'] ?? [] as $loc => $snd) if (($snd['status'] ?? '') !== 'ok') $msgs[] = sprintf($loc === 'local' ? 'local send %s' : 'remote send %s', $snd['status'] ?? '?');
     }
     if ($rank[$h] > $rank[$health]) $health = $h;
     $items[] = [

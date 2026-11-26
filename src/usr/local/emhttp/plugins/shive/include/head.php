@@ -9,4 +9,6 @@ $shiveCssV = @filemtime(__DIR__ . '/../css/shive.css') ?: time();
 $shiveJsV  = @filemtime(__DIR__ . '/../js/shive.js') ?: time();
 echo "<link rel='stylesheet' href='/plugins/shive/css/shive.css?v=$shiveCssV'>\n";
 echo '<script>window.SHIVE_CSRF = ' . json_encode(shive_csrf_token()) . ";</script>\n";
+shive_titles_sync();          // repairs the tab titles if a language pack update removed our file
+echo shive_i18n_script();
 echo "<script src='/plugins/shive/js/shive.js?v=$shiveJsV'></script>\n";

@@ -6,66 +6,66 @@ Markdown="false"
 <?php require_once '/usr/local/emhttp/plugins/shive/include/head.php'; ?>
 <div class="shive" id="shive-schedules" data-csrf="<?=htmlspecialchars(shive_csrf_token(), ENT_QUOTES)?>">
   <div class="shive-section">
-    <div class="shive-section-head"><h3><i class="fa fa-clock-o"></i> Schedules</h3><a class="shive-btn" onclick="Shive.sched.edit()"><i class="fa fa-plus"></i> Add schedule</a><a class="shive-ico" title="Refresh" onclick="Shive.sched.load()"><i class="fa fa-refresh"></i></a></div>
-    <div id="sched-tiles" class="shive-tiles wide"><p class="shive-hint">loading…</p></div>
+    <div class="shive-section-head"><h3><i class="fa fa-clock-o"></i> <?=shive_t('Schedules')?></h3><a class="shive-btn" onclick="Shive.sched.edit()"><i class="fa fa-plus"></i> <?=shive_t('Add schedule')?></a><a class="shive-ico" title="<?=htmlspecialchars(shive_t('Refresh'), ENT_QUOTES)?>" onclick="Shive.sched.load()"><i class="fa fa-refresh"></i></a></div>
+    <div id="sched-tiles" class="shive-tiles wide"><p class="shive-hint"><?=shive_t('loading…')?></p></div>
   </div>
 
   <div id="sched-editor" class="shive-panel" style="display:none">
-    <h3 id="sched-editor-title">New schedule</h3>
+    <h3 id="sched-editor-title"><?=shive_t('New schedule')?></h3>
     <div class="shive-form">
-    <h4 class="shive-form-sec">General</h4><label class="shive-form-l">Name</label><div><input type="text" id="f-name" maxlength="64" placeholder="e.g. Nightly appdata backup" style="width:24rem"> <span class="shive-hint">Free text, up to 64 characters. Just a label – a fixed hex ID is assigned on save and used for everything else.</span></div>
-    <label class="shive-form-l">Enabled</label><div><span><label><input type="checkbox" id="f-enabled" checked> run this schedule</label></span></div>
-    <h4 class="shive-form-sec">Source</h4><label class="shive-form-l">Datasets</label><div><input type="text" id="f-ds-filter" placeholder="filter…" style="width:24rem" oninput="Shive.sched.filterDs()"><div id="f-datasets" class="shive-dslist"></div><span id="f-ds-count" class="shive-hint"></span><br><label><input type="checkbox" id="f-recursive" checked onchange="Shive.sched.excludeUI()"> include child datasets (recursive snapshot)</label>
+    <h4 class="shive-form-sec"><?=shive_t('General')?></h4><label class="shive-form-l"><?=shive_t('Name')?></label><div><input type="text" id="f-name" maxlength="64" placeholder="<?=htmlspecialchars(shive_t('e.g. Nightly appdata backup'), ENT_QUOTES)?>" style="width:24rem"> <span class="shive-hint"><?=shive_t('Free text, up to 64 characters. Just a label – a fixed hex ID is assigned on save and used for everything else.')?></span></div>
+    <label class="shive-form-l"><?=shive_t('Enabled')?></label><div><span><label><input type="checkbox" id="f-enabled" checked> <?=shive_t('run this schedule')?></label></span></div>
+    <h4 class="shive-form-sec"><?=shive_t('Source')?></h4><label class="shive-form-l"><?=shive_t('Datasets')?></label><div><input type="text" id="f-ds-filter" placeholder="<?=htmlspecialchars(shive_t('filter…'), ENT_QUOTES)?>" style="width:24rem" oninput="Shive.sched.filterDs()"><div id="f-datasets" class="shive-dslist"></div><span id="f-ds-count" class="shive-hint"></span><br><label><input type="checkbox" id="f-recursive" checked onchange="Shive.sched.excludeUI()"> <?=shive_t('include child datasets (recursive snapshot)')?></label>
     <div id="f-excl-wrap"><div class="shive-dslist" id="f-exclude"></div>
-    <span class="shive-hint">Tick any child dataset to leave out of the snapshot entirely - no snapshot means nothing to replicate either. Excluding a dataset also excludes everything below it.</span></div></div>
-    <h4 class="shive-form-sec">When</h4><label class="shive-form-l">Frequency</label><div>
-      <select id="f-frequency" onchange="Shive.sched.freqUI()"><option value="hourly">Hourly</option><option value="daily" selected>Daily</option><option value="weekly">Weekly</option><option value="monthly">Monthly</option><option value="custom">Custom cron</option></select>
-      <span id="f-time-wrap"> at <input type="time" id="f-time" value="03:00"></span>
-      <span id="f-weekday-wrap" style="display:none"> on <select id="f-weekday"><option value="0">Sunday</option><option value="1">Monday</option><option value="2">Tuesday</option><option value="3">Wednesday</option><option value="4">Thursday</option><option value="5">Friday</option><option value="6">Saturday</option></select></span>
-      <span id="f-monthday-wrap" style="display:none"> on day <input type="number" id="f-monthday" min="1" max="28" value="1" style="width:4rem"></span>
+    <span class="shive-hint"><?=shive_t('Tick any child dataset to leave out of the snapshot entirely - no snapshot means nothing to replicate either. Excluding a dataset also excludes everything below it.')?></span></div></div>
+    <h4 class="shive-form-sec"><?=shive_t('When')?></h4><label class="shive-form-l"><?=shive_t('Frequency')?></label><div>
+      <select id="f-frequency" onchange="Shive.sched.freqUI()"><option value="hourly"><?=shive_t('Hourly')?></option><option value="daily" selected><?=shive_t('Daily')?></option><option value="weekly"><?=shive_t('Weekly')?></option><option value="monthly"><?=shive_t('Monthly')?></option><option value="custom"><?=shive_t('Custom cron')?></option></select>
+      <span id="f-time-wrap"> <?=shive_t('at')?> <input type="time" id="f-time" value="03:00"></span>
+      <span id="f-weekday-wrap" style="display:none"> <?=shive_t('on')?> <select id="f-weekday"><option value="0"><?=shive_t('Sunday')?></option><option value="1"><?=shive_t('Monday')?></option><option value="2"><?=shive_t('Tuesday')?></option><option value="3"><?=shive_t('Wednesday')?></option><option value="4"><?=shive_t('Thursday')?></option><option value="5"><?=shive_t('Friday')?></option><option value="6"><?=shive_t('Saturday')?></option></select></span>
+      <span id="f-monthday-wrap" style="display:none"> <?=shive_t('on day')?> <input type="number" id="f-monthday" min="1" max="28" value="1" style="width:4rem"></span>
       <span id="f-cron-wrap" style="display:none"> <input type="text" id="f-cron" placeholder="*/6 * * * *" style="width:12rem"></span>
     </div>
-    <h4 class="shive-form-sec">Containers</h4><label class="shive-form-l">Docker awareness</label><div><span class="shive-row"><label><input type="checkbox" id="f-docker"> stop linked containers before the snapshot, restart right after</label></span>
-  <span class="shive-row"><a class="shive-btn" onclick="Shive.sched.showLinked()"><i class="fa fa-search"></i> Show linked containers</a></span>
+    <h4 class="shive-form-sec"><?=shive_t('Containers')?></h4><label class="shive-form-l"><?=shive_t('Docker awareness')?></label><div><span class="shive-row"><label><input type="checkbox" id="f-docker"> <?=shive_t('stop linked containers before the snapshot, restart right after')?></label></span>
+  <span class="shive-row"><a class="shive-btn" onclick="Shive.sched.showLinked()"><i class="fa fa-search"></i> <?=shive_t('Show linked containers')?></a></span>
   <span id="f-linked" class="shive-hint"></span></div>
-    <h4 class="shive-form-sec">Copies</h4><label class="shive-form-l">Local backup target</label><div>
-  <span class="shive-row"><label><input type="checkbox" id="f-local-on"> enabled</label>
+    <h4 class="shive-form-sec"><?=shive_t('Copies')?></h4><label class="shive-form-l"><?=shive_t('Local backup target')?></label><div>
+  <span class="shive-row"><label><input type="checkbox" id="f-local-on"> <?=shive_t('enabled')?></label>
     <input type="text" id="f-local-ds" list="f-local-ds-list" placeholder="pool/dataset" style="width:18rem" onblur="Shive.sched.checkParent('local')">
     <datalist id="f-local-ds-list"></datalist></span>
   <span id="f-local-parent-hint" class="shive-hint" style="display:none"></span>
-  <span class="shive-row"><label><input type="checkbox" id="f-local-own" onchange="Shive.sched.sendUI('local')"> own send schedule</label>
+  <span class="shive-row"><label><input type="checkbox" id="f-local-own" onchange="Shive.sched.sendUI('local')"> <?=shive_t('own send schedule')?></label>
     <span id="f-local-sched" style="display:none">
-      <select id="f-local-frequency" onchange="Shive.sched.sendUI('local')"><option value="hourly">Hourly</option><option value="daily" selected>Daily</option><option value="weekly">Weekly</option><option value="monthly">Monthly</option><option value="custom">Custom cron</option></select>
-      <span id="f-local-time-wrap">at <input type="time" id="f-local-time" value="04:00"></span>
-      <span id="f-local-weekday-wrap" style="display:none">on <select id="f-local-weekday"><option value="0">Sunday</option><option value="1">Monday</option><option value="2">Tuesday</option><option value="3">Wednesday</option><option value="4">Thursday</option><option value="5">Friday</option><option value="6">Saturday</option></select></span>
-      <span id="f-local-monthday-wrap" style="display:none">on day <input type="number" id="f-local-monthday" min="1" max="28" value="1" style="width:4rem"></span>
+      <select id="f-local-frequency" onchange="Shive.sched.sendUI('local')"><option value="hourly"><?=shive_t('Hourly')?></option><option value="daily" selected><?=shive_t('Daily')?></option><option value="weekly"><?=shive_t('Weekly')?></option><option value="monthly"><?=shive_t('Monthly')?></option><option value="custom"><?=shive_t('Custom cron')?></option></select>
+      <span id="f-local-time-wrap"><?=shive_t('at')?> <input type="time" id="f-local-time" value="04:00"></span>
+      <span id="f-local-weekday-wrap" style="display:none"><?=shive_t('on')?> <select id="f-local-weekday"><option value="0"><?=shive_t('Sunday')?></option><option value="1"><?=shive_t('Monday')?></option><option value="2"><?=shive_t('Tuesday')?></option><option value="3"><?=shive_t('Wednesday')?></option><option value="4"><?=shive_t('Thursday')?></option><option value="5"><?=shive_t('Friday')?></option><option value="6"><?=shive_t('Saturday')?></option></select></span>
+      <span id="f-local-monthday-wrap" style="display:none"><?=shive_t('on day')?> <input type="number" id="f-local-monthday" min="1" max="28" value="1" style="width:4rem"></span>
       <span id="f-local-cron-wrap" style="display:none"><input type="text" id="f-local-cron" placeholder="0 4 * * 0" style="width:10rem"></span>
     </span></span>
-  <span class="shive-row"><span>additionally skip when sending here:</span></span>
+  <span class="shive-row"><span><?=shive_t('additionally skip when sending here:')?></span></span>
   <div class="shive-dslist" id="f-local-exclude"></div>
-  <span class="shive-hint">adds to the snapshot exclusions above - useful for large, re-downloadable data you want a local snapshot of but no copy on this target.</span>
-  <span class="shive-hint">enter the <b>root</b> dataset for backups on this pool, e.g. <code>pool/backups</code> - not the exact destination. Each source dataset is placed underneath automatically as <code>&lt;root&gt;/&lt;basename&gt;</code>, so one root can hold several schedules' backups side by side. Received via <code>zfs send -I</code>. Without an own schedule the send runs right after each snapshot.</span></div>
-    <label class="shive-form-l">Remote backup target (SSH)</label><div>
-  <span class="shive-row"><label><input type="checkbox" id="f-remote-on"> enabled</label>
+  <span class="shive-hint"><?=shive_t('adds to the snapshot exclusions above - useful for large, re-downloadable data you want a local snapshot of but no copy on this target.')?></span>
+  <span class="shive-hint"><?=shive_t('enter the <b>root</b> dataset for backups on this pool, e.g. <code>pool/backups</code> - not the exact destination. Each source dataset is placed underneath automatically as <code>&lt;root&gt;/&lt;basename&gt;</code>, so one root can hold several schedules\' backups side by side. Received via <code>zfs send -I</code>. Without an own schedule the send runs right after each snapshot.')?></span></div>
+    <label class="shive-form-l"><?=shive_t('Remote backup target (SSH)')?></label><div>
+  <span class="shive-row"><label><input type="checkbox" id="f-remote-on"> <?=shive_t('enabled')?></label>
     <span class="shive-nowrap"><input type="text" id="f-remote-user" placeholder="root" style="width:6rem">@<input type="text" id="f-remote-host" placeholder="nas.lan" style="width:11rem">:<input type="number" id="f-remote-port" value="22" style="width:5rem">/<input type="text" id="f-remote-ds" placeholder="pool/dataset" style="width:16rem" onblur="Shive.sched.checkParent('remote')"></span></span>
-  <span class="shive-row"><a class="shive-btn" onclick="Shive.sched.testRemote()"><i class="fa fa-plug"></i> Test connection</a></span>
+  <span class="shive-row"><a class="shive-btn" onclick="Shive.sched.testRemote()"><i class="fa fa-plug"></i> <?=shive_t('Test connection')?></a></span>
   <span id="f-remote-parent-hint" class="shive-hint" style="display:none"></span>
-  <span class="shive-row"><label><input type="checkbox" id="f-remote-own" onchange="Shive.sched.sendUI('remote')"> own send schedule</label>
+  <span class="shive-row"><label><input type="checkbox" id="f-remote-own" onchange="Shive.sched.sendUI('remote')"> <?=shive_t('own send schedule')?></label>
     <span id="f-remote-sched" style="display:none">
-      <select id="f-remote-frequency" onchange="Shive.sched.sendUI('remote')"><option value="hourly">Hourly</option><option value="daily">Daily</option><option value="weekly" selected>Weekly</option><option value="monthly">Monthly</option><option value="custom">Custom cron</option></select>
-      <span id="f-remote-time-wrap">at <input type="time" id="f-remote-time" value="04:00"></span>
-      <span id="f-remote-weekday-wrap">on <select id="f-remote-weekday"><option value="0">Sunday</option><option value="1">Monday</option><option value="2">Tuesday</option><option value="3">Wednesday</option><option value="4">Thursday</option><option value="5">Friday</option><option value="6">Saturday</option></select></span>
-      <span id="f-remote-monthday-wrap" style="display:none">on day <input type="number" id="f-remote-monthday" min="1" max="28" value="1" style="width:4rem"></span>
+      <select id="f-remote-frequency" onchange="Shive.sched.sendUI('remote')"><option value="hourly"><?=shive_t('Hourly')?></option><option value="daily"><?=shive_t('Daily')?></option><option value="weekly" selected><?=shive_t('Weekly')?></option><option value="monthly"><?=shive_t('Monthly')?></option><option value="custom"><?=shive_t('Custom cron')?></option></select>
+      <span id="f-remote-time-wrap"><?=shive_t('at')?> <input type="time" id="f-remote-time" value="04:00"></span>
+      <span id="f-remote-weekday-wrap"><?=shive_t('on')?> <select id="f-remote-weekday"><option value="0"><?=shive_t('Sunday')?></option><option value="1"><?=shive_t('Monday')?></option><option value="2"><?=shive_t('Tuesday')?></option><option value="3"><?=shive_t('Wednesday')?></option><option value="4"><?=shive_t('Thursday')?></option><option value="5"><?=shive_t('Friday')?></option><option value="6"><?=shive_t('Saturday')?></option></select></span>
+      <span id="f-remote-monthday-wrap" style="display:none"><?=shive_t('on day')?> <input type="number" id="f-remote-monthday" min="1" max="28" value="1" style="width:4rem"></span>
       <span id="f-remote-cron-wrap" style="display:none"><input type="text" id="f-remote-cron" placeholder="0 4 * * 0" style="width:10rem"></span>
     </span></span>
   <span id="f-remote-result" class="shive-hint"></span>
-  <span class="shive-row"><span>additionally skip when sending here:</span></span>
+  <span class="shive-row"><span><?=shive_t('additionally skip when sending here:')?></span></span>
   <div class="shive-dslist" id="f-remote-exclude"></div>
-  <span class="shive-hint">same root convention as the local target above: enter the root dataset on the remote pool, e.g. <code>pool/backups</code>; each source dataset is placed underneath as <code>&lt;root&gt;/&lt;basename&gt;</code>.</span></div>
-    <h4 class="shive-form-sec">Clean-up</h4><label class="shive-form-l">Retention</label><div>
-      <table class="shive-retention"><thead><tr><th></th><th>Mode</th><th>Age (days)</th><th>Hourly</th><th>Daily</th><th>Weekly</th><th>Monthly</th></tr></thead><tbody>
-      <?php foreach (['source'=>'Source','local'=>'Local target','remote'=>'Remote target'] as $k=>$l): ?>
-      <tr><td><?=$l?></td><td><select id="f-ret-<?=$k?>-mode" onchange="Shive.sched.retUI('<?=$k?>')"><option value="gfs">GFS</option><option value="age">Age</option></select></td>
+  <span class="shive-hint"><?=shive_t('same root convention as the local target above: enter the root dataset on the remote pool, e.g. <code>pool/backups</code>; each source dataset is placed underneath as <code>&lt;root&gt;/&lt;basename&gt;</code>.')?></span></div>
+    <h4 class="shive-form-sec"><?=shive_t('Clean-up')?></h4><label class="shive-form-l"><?=shive_t('Retention')?></label><div>
+      <table class="shive-retention"><thead><tr><th></th><th><?=shive_t('Mode')?></th><th><?=shive_t('Age (days)')?></th><th><?=shive_t('Hourly')?></th><th><?=shive_t('Daily')?></th><th><?=shive_t('Weekly')?></th><th><?=shive_t('Monthly')?></th></tr></thead><tbody>
+      <?php foreach (['source'=>shive_t('Source'),'local'=>shive_t('Local target'),'remote'=>shive_t('Remote target')] as $k=>$l): ?>
+      <tr><td><?=$l?></td><td><select id="f-ret-<?=$k?>-mode" onchange="Shive.sched.retUI('<?=$k?>')"><option value="gfs">GFS</option><option value="age"><?=shive_t('Age')?></option></select></td>
       <td class="ret-age-<?=$k?>"><input type="number" id="f-ret-<?=$k?>-days" value="30" min="0"></td>
       <td class="ret-gfs-<?=$k?>"><input type="number" id="f-ret-<?=$k?>-hourly" value="0" min="0"></td>
       <td class="ret-gfs-<?=$k?>"><input type="number" id="f-ret-<?=$k?>-daily" value="7" min="0"></td>
@@ -73,11 +73,11 @@ Markdown="false"
       <td class="ret-gfs-<?=$k?>"><input type="number" id="f-ret-<?=$k?>-monthly" value="3" min="0"></td></tr>
       <?php endforeach; ?>
       </tbody></table>
-      <span class="shive-hint"><b>GFS</b> keeps the newest snapshot of each of the last N hours / days / ISO weeks / months <em>that contain snapshots</em> (by ZFS creation time) – tiers count buckets, not elapsed time. Hourly only makes sense for hourly (or more frequent) schedules: on a daily schedule "24 hourly" would keep 24 daily snapshots.<br><b>Age</b> deletes everything older than N days.<br>The newest snapshot is always kept, whichever mode is used.</span>
+      <span class="shive-hint"><?=shive_t('<b>GFS</b> keeps the newest snapshot of each of the last N hours / days / ISO weeks / months <em>that contain snapshots</em> (by ZFS creation time) – tiers count buckets, not elapsed time. Hourly only makes sense for hourly (or more frequent) schedules: on a daily schedule "24 hourly" would keep 24 daily snapshots.<br><b>Age</b> deletes everything older than N days.<br>The newest snapshot is always kept, whichever mode is used.')?></span>
     </div>
-    <h4 class="shive-form-sec">Other</h4><label class="shive-form-l">Advanced</label><div>exclude properties on receive: <input type="text" id="f-excl" value="mountpoint,canmount,sharenfs,sharesmb" style="width:24rem"><br><label><input type="checkbox" id="f-notify" checked> notify on success</label></div>
+    <h4 class="shive-form-sec"><?=shive_t('Other')?></h4><label class="shive-form-l"><?=shive_t('Advanced')?></label><div><?=shive_t('exclude properties on receive:')?> <input type="text" id="f-excl" value="mountpoint,canmount,sharenfs,sharesmb" style="width:24rem"><br><label><input type="checkbox" id="f-notify" checked> <?=shive_t('notify on success')?></label></div>
     </div>
-    <div class="shive-actions"><a class="shive-btn" onclick="Shive.sched.save()"><i class="fa fa-check"></i> Save</a> <a class="shive-btn" onclick="$('#sched-editor').hide()">Cancel</a> <span id="sched-errors" class="shive-err"></span></div>
+    <div class="shive-actions"><a class="shive-btn" onclick="Shive.sched.save()"><i class="fa fa-check"></i> <?=shive_t('Save')?></a> <a class="shive-btn" onclick="$('#sched-editor').hide()"><?=shive_t('Cancel')?></a> <span id="sched-errors" class="shive-err"></span></div>
   </div>
   <div id="prune-preview" class="shive-panel" style="display:none"></div>
 </div>
