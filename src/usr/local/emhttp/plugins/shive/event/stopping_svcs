@@ -1,5 +1,10 @@
 #!/bin/bash
 # services stopping (docker still up): stop running jobs gracefully; their trap resumes containers
+# RDX: a backup run reads from the pools that are about to go away - stop it; its finalize exports
+# and closes the cartridge, which stays in the drive with an alert.
+if pkill -TERM -f "/usr/local/emhttp/plugins/shive/scripts/shive-rdx-run" 2>/dev/null; then
+  for _ in $(seq 1 60); do pgrep -f "shive/scripts/shive-rdx-run" >/dev/null || break; sleep 1; done
+fi
 pkill -TERM -f "/usr/local/emhttp/plugins/shive/scripts/shive-run" 2>/dev/null || exit 0
 for _ in $(seq 1 60); do pgrep -f "shive/scripts/shive-run" >/dev/null || break; sleep 1; done
 pkill -KILL -f "/usr/local/emhttp/plugins/shive/scripts/shive-run" 2>/dev/null || true

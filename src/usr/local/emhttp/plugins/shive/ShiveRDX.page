@@ -1,0 +1,22 @@
+Menu="Shive:6"
+Title="RDX"
+Tabs="true"
+Markdown="false"
+---
+<?php require_once '/usr/local/emhttp/plugins/shive/include/head.php';
+$rdxJsV = @filemtime('/usr/local/emhttp/plugins/shive/js/shive-rdx.js') ?: time(); ?>
+<div class="shive" id="shive-rdx">
+  <div id="rdx-bar" class="shive-statusbar">loading…</div>
+  <div id="rdx-setup"></div>
+  <div id="rdx-attention"></div>
+  <div class="shive-section"><div class="shive-section-head"><h3><i class="fa fa-hdd-o"></i> Cartridges</h3><a class="shive-btn" onclick="ShiveRDX.wiz.open()"><i class="fa fa-plus"></i> Set up a cartridge</a></div>
+    <div id="rdx-wizard" class="shive-panel" style="display:none"></div>
+    <div id="rdx-carts" class="shive-tiles"></div></div>
+  <div class="shive-section"><div class="shive-section-head"><h3><i class="fa fa-folder-open"></i> Shares</h3><a class="shive-btn" onclick="ShiveRDX.shares.addForm()"><i class="fa fa-plus"></i> Add share</a></div>
+    <div id="rdx-share-form" class="shive-panel" style="display:none"></div>
+    <div id="rdx-assign" class="shive-panel" style="display:none"></div>
+    <table class="shive-table shive-compact"><thead><tr><th>Share</th><th>Source</th><th>Cartridges</th><th>Brake (deleted / changed)</th><th>Last backup</th><th></th></tr></thead><tbody id="rdx-shares"></tbody></table></div>
+  <details id="rdx-settings" class="shive-section"></details>
+</div>
+<script src="/plugins/shive/js/shive-rdx.js?v=<?=$rdxJsV?>"></script>
+<script>$(function(){ ShiveRDX.rdx.init(); });</script>

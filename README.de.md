@@ -414,8 +414,9 @@ Ausführlicher in [`docs/TESTING.md`](docs/TESTING.md).
 
 ## Bekannte Einschränkungen
 
-- **Docker-Compose-Stacks** werden containerweise gestoppt und gestartet, nicht in der
-  Abhängigkeitsreihenfolge des Stacks.
+- **Docker-Compose-Stacks**: Shive liest das `depends_on` des Stacks nicht. Container werden einzeln
+  gestoppt und gestartet, in der Startreihenfolge aus dem Containers-Reiter (nicht eingereihte zuerst,
+  alphabetisch) - die Container eines Stacks also in die Reihenfolge aufnehmen.
 - **Bind-Mounts über `/mnt/user`** lassen sich nur auflösen, wenn derselbe Pfad auf einem Pool
   existiert. Andernfalls hilft der manuelle Eintrag im Containers-Reiter.
 - **Mehrere Quell-Datasets in einem Zeitplan** landen als `<ziel>/<letzter-pfadteil>` – diese

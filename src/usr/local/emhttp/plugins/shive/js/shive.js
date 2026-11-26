@@ -18,6 +18,62 @@ var Shive = (function () {
   function fmtIso(t) { return t ? new Date(t).toLocaleString() : '–'; }
   function bytes(b) { var u = ['B', 'K', 'M', 'G', 'T']; var i = 0; while (b >= 1024 && i < 4) { b /= 1024; i++; } return (Math.round(b * 10) / 10) + u[i]; }
   function badge(s) { return '<span class="shive-badge ' + esc(s) + '">' + esc(s) + '</span>'; }
+  function ago(t) { if (!t) return 'never'; var d = Date.now() / 1000 - t; if (d < 3600) return Math.max(1, Math.round(d / 60)) + ' min ago'; if (d < 86400) return Math.round(d / 3600) + ' h ago'; var n = Math.round(d / 86400); return n + (n === 1 ? ' day ago' : ' days ago'); }
+
+  /* ---- layout primitives shared by every tab (css: shive-btn, shive-ico, shive-menu, shive-form,
+     shive-tile …). `js` arguments are trusted handler code built from ids/indices, never free text. */
+  function btn(label, js, icon, cls) { return '<a class="shive-btn' + (cls ? ' ' + cls : '') + '" onclick="' + js + '">' + (icon ? '<i class="fa fa-' + icon + '"></i> ' : '') + esc(label) + '</a>'; }
+  function ico(icon, title, js) { return '<a class="shive-ico" title="' + esc(title) + '" onclick="' + js + '"><i class="fa fa-' + icon + '"></i></a>'; }
+  function menu(items) {   // [[label, js], ...] -> "..." menu; null entries are skipped
+    items = items.filter(Boolean);
+    return '<span class="shive-menu"><a class="shive-ico" title="More actions" onclick="Shive.util.menuToggle(event,this)"><i class="fa fa-ellipsis-h"></i></a><span class="shive-menu-list">' +
+      items.map(function (i) { return '<a onclick="' + i[1] + '">' + esc(i[0]) + '</a>'; }).join('') + '</span></span>';
+  }
+  function menuClose() { $('.shive-menu.open').removeClass('open'); }
+  function menuToggle(ev, el) {
+    ev.stopPropagation();
+    var m = $(el).closest('.shive-menu'), open = m.hasClass('open');
+    menuClose();
+    if (open) return;
+    m.addClass('open');
+    // position:fixed - Unraid's .content has overflow-x:auto, which clips an absolutely placed menu
+    // at the panel's edge; opens upwards when there is no room below
+    var l = m.find('.shive-menu-list'), r = el.getBoundingClientRect(), h = l.outerHeight(), w = l.outerWidth();
+    var top = r.bottom + 2;
+    if (top + h > window.innerHeight - 8 && r.top - h - 2 > 8) top = r.top - h - 2;
+    l.css({ top: top, left: Math.max(8, Math.min(r.right - w, window.innerWidth - w - 8)) });
+  }
+  $(document).on('click', menuClose);
+  window.addEventListener('scroll', menuClose, true);   // a fixed menu would drift away from its button
+  function row(label, content, hint) { return '<label class="shive-form-l">' + esc(label) + '</label><div>' + content + (hint ? ' <span class="shive-hint">' + esc(hint) + '</span>' : '') + '</div>'; }
+  function form(rows) { return '<div class="shive-form">' + rows.join('') + '</div>'; }
+  function actions(html) { return '<div class="shive-actions">' + html + '</div>'; }
+  function choice(name, opts) {   // radio list: [[value, label html, checked], ...]
+    return '<div class="shive-choice">' + opts.map(function (o) {
+      return '<label><input type="radio" name="' + name + '" value="' + esc(o[0]) + '"' + (o[2] ? ' checked' : '') + '> <span>' + o[1] + '</span></label>';
+    }).join('') + '</div>';
+  }
+  // In-page modal instead of window.confirm/prompt: every choice is a labelled control, nothing
+  // depends on knowing what "OK" or "Cancel" stands for. buttons: [{label, icon, cls, fn(box)}];
+  // fn returning false keeps the dialog open (e.g. a confirmation that was not typed yet).
+  function dialog(o) {
+    $('.shive-modal-wrap').remove();
+    var w = $('<div class="shive shive-modal-wrap"><div class="shive-modal" role="dialog" aria-modal="true"><h3></h3><div class="shive-modal-body"></div><div class="shive-actions"></div></div></div>');
+    var close = function () { w.remove(); $(document).off('keydown.shivedlg'); };
+    w.find('h3').text(o.title); w.find('.shive-modal-body').html(o.body);
+    (o.buttons || []).forEach(function (b, i) {
+      $('<a class="shive-btn" data-b="' + i + '"></a>').addClass(b.cls || '').html((b.icon ? '<i class="fa fa-' + b.icon + '"></i> ' : '') + esc(b.label))
+        .on('click', function () { if (b.fn(w) !== false) close(); }).appendTo(w.find('.shive-actions'));
+    });
+    $('<a class="shive-btn">Cancel</a>').on('click', close).appendTo(w.find('.shive-actions'));
+    w.on('mousedown', function (e) { if (e.target === w[0]) close(); });
+    $(document).on('keydown.shivedlg', function (e) { if (e.key === 'Escape') close(); });
+    $('body').append(w);
+    if (o.change) { w.on('change input', function () { o.change(w); }); o.change(w); }
+    w.find('input[type=text],input:not([type])').first().trigger('focus');
+    return w;
+  }
+  function errOf(x, fallback) { return (x && x.responseJSON && x.responseJSON.error) || fallback || ('request failed (HTTP ' + (x ? x.status : '?') + ')'); }
   var datasets = [], pools = [], schedules = [];
 
   function loadInventory() {
@@ -33,31 +89,39 @@ var Shive = (function () {
       $('#f-datasets').html(datasets.map(function (d) { return '<label data-name="' + esc(d.name) + '"><input type="checkbox" class="f-ds" value="' + esc(d.name) + '" onchange="Shive.sched.dsCount()">' + esc(d.name) + (d.encrypted ? ' 🔒' : '') + '</label>'; }).join(''));
     },
     load: function () {
-      var tgtSched = function (t) {
-        return t.own_schedule ? '<br><span class="shive-hint">' + esc(t.frequency) + ' · ' + esc(t.cron_expr) + '</span>'
-                              : '<br><span class="shive-hint">with snapshot</span>';
+      var tgt = function (t, where) {
+        if (!t.enabled) return '<span class="shive-hint">–</span>';
+        return '<span class="shive-mono">' + esc(where) + '</span><br><span class="shive-hint">' + (t.own_schedule ? esc(t.frequency) + ' · <span class="shive-mono">' + esc(t.cron_expr) + '</span>' : 'right after the snapshot') + '</span>';
       };
       get('schedules').then(function (r) {
         schedules = r.schedules;
         $('#cron-warning').remove();
-        if (!r.cron_active) $('#shive-schedules').prepend('<p id="cron-warning" class="shive-err">' +
-          'Warning: no Shive entry found in /etc/cron.d/root – scheduled runs will not fire. ' +
+        if (!r.cron_active) $('#shive-schedules').prepend('<p id="cron-warning" class="shive-attn">' +
+          '<i class="fa fa-exclamation-triangle shive-err"></i> No Shive entry found in /etc/cron.d/root – scheduled runs will not fire. ' +
           'Run <span class="shive-mono">update_cron</span> on the console, or re-save a schedule to retry.</p>');
         get('status').then(function (st) {
           var byId = {}; st.schedules.forEach(function (s) { byId[s.id] = s; });
-          if (!schedules.length) { $('#sched-rows').html('<tr><td colspan="9">No schedules yet.</td></tr>'); return; }
-          $('#sched-rows').html(schedules.map(function (s) {
-            var x = byId[s.id] || {}, l = x.last, last = x.running ? badge('running') + ' ' + esc(x.running.phase) : (l ? badge(l.status) + ' ' + esc(fmtIso(l.finished)) : '–');
-            if (x.messages && x.messages.length) last += '<br><span class="shive-hint">' + esc(x.messages.join(' · ')) + '</span>';
-            return '<tr' + (s.enabled ? '' : ' class="shive-dim"') + '><td><b>' + esc(s.name) + '</b> <span class="shive-mono shive-hint">#' + esc(s.id) + '</span>' + (s.enabled ? '' : '<br><span class="shive-hint">disabled</span>') + '</td>' +
-              '<td class="shive-mono">' + esc(s.tag_prefix) + '…</td>' +
-              '<td class="shive-mono">' + s.datasets.map(esc).join('<br>') + (s.recursive ? '<br><span class="shive-hint">+children</span>' : '') + '</td>' +
-              '<td>' + esc(s.frequency) + '<br><span class="shive-mono shive-hint">' + esc(s.cron_expr) + '</span></td>' +
-              '<td>' + (s.docker_aware ? '<span class="shive-pill ok">yes</span>' : '<span class="shive-pill off">no</span>') + '</td>' +
-              '<td class="shive-mono">' + (s.local_target.enabled ? esc(s.local_target.dataset) + tgtSched(s.local_target) : '–') + '</td>' +
-              '<td class="shive-mono">' + (s.remote_target.enabled ? esc(s.remote_target.host + ':' + s.remote_target.dataset) + tgtSched(s.remote_target) : '–') + '</td>' +
-              '<td>' + last + '</td>' +
-              '<td><span class="buttons-spaced"><input type="button" value="Run" onclick="Shive.sched.run(\'' + esc(s.id) + '\',0)"> <input type="button" value="Dry run" onclick="Shive.sched.run(\'' + esc(s.id) + '\',1)"> <input type="button" value="Prune preview" onclick="Shive.sched.prunePreview(\'' + esc(s.id) + '\')"> <input type="button" value="Edit" onclick="Shive.sched.edit(\'' + esc(s.id) + '\')"> <input type="button" value="Delete" onclick="Shive.sched.del(\'' + esc(s.id) + '\')"></span></td></tr>';
+          if (!schedules.length) { $('#sched-tiles').html('<p class="shive-hint">No schedules yet – <a onclick="Shive.sched.edit()">add the first one</a>.</p>'); return; }
+          $('#sched-tiles').html(schedules.map(function (s) {
+            var x = byId[s.id] || {}, l = x.last, id = esc(s.id);
+            var stt = x.running ? 'running' : (l ? l.status : 'never');
+            var cls = !s.enabled ? 'off' : stt === 'running' ? 'run' : (stt === 'failed' || stt === 'crashed') ? 'bad' : stt === 'warning' ? 'warn' : stt === 'never' ? 'off' : '';
+            var first = s.datasets.slice(0, 3), rest = s.datasets.slice(3), tag = function (d) { return '<span class="shive-tag shive-mono">' + esc(d) + '</span>'; };
+            var ds = first.map(tag).join(' ') + (rest.length ? ' <details class="shive-more"><summary>+' + rest.length + ' more</summary>' + rest.map(tag).join(' ') + '</details>' : '') +
+              (s.recursive ? ' <span class="shive-hint">+ children</span>' : '');
+            var r = s.remote_target;
+            return '<div class="shive-tile' + (cls ? ' is-' + cls : '') + '">' +
+              '<div class="shive-tile-head"><span><b>' + esc(s.name) + '</b> <span class="shive-mono shive-hint">#' + id + '</span></span>' +
+                '<span>' + (s.enabled ? (stt === 'never' ? '<span class="shive-badge idle">never run</span>' : badge(stt)) : badge('disabled')) + '</span></div>' +
+              '<div class="shive-tile-row"><span class="shive-hint">Last run</span><span>' + (x.running ? esc(x.running.phase) : l ? esc(fmtIso(l.finished)) : 'never') + '</span></div>' +
+              '<div class="shive-tile-row"><span class="shive-hint">When</span><span>' + esc(s.frequency) + ' · <span class="shive-mono">' + esc(s.cron_expr) + '</span></span></div>' +
+              '<div class="shive-tile-row"><span class="shive-hint">Datasets</span><span>' + ds + '</span></div>' +
+              '<div class="shive-tile-row"><span class="shive-hint">Containers</span><span>' + (s.docker_aware ? 'stopped for the snapshot' : '<span class="shive-hint">not touched</span>') + '</span></div>' +
+              '<div class="shive-tile-row"><span class="shive-hint">Local copy</span><span>' + tgt(s.local_target, s.local_target.dataset) + '</span></div>' +
+              '<div class="shive-tile-row"><span class="shive-hint">Remote copy</span><span>' + tgt(r, r.host + ':' + r.dataset) + '</span></div>' +
+              (x.messages && x.messages.length ? '<div class="shive-tile-warn">' + x.messages.map(esc).join('<br>') + '</div>' : '') +
+              '<div class="shive-tile-foot">' + btn('Run', 'Shive.sched.run(\'' + id + '\',0)', 'play') + btn('Edit', 'Shive.sched.edit(\'' + id + '\')', 'pencil') +
+                menu([['Dry run', 'Shive.sched.run(\'' + id + '\',1)'], ['Prune preview', 'Shive.sched.prunePreview(\'' + id + '\')'], ['Delete…', 'Shive.sched.del(\'' + id + '\')']]) + '</div></div>';
           }).join(''));
         });
       });
@@ -246,7 +310,7 @@ var Shive = (function () {
           p.destroy.forEach(function (k) { h += '<li class="shive-err">destroy ' + esc(k) + '</li>'; });
           h += '</ul>';
         });
-        $('#prune-preview').html(h + '<input type="button" value="Close" onclick="$(\'#prune-preview\').hide()">');
+        $('#prune-preview').html(h + actions(btn('Close', '$(\'#prune-preview\').hide()')));
       });
     }
   };
@@ -258,8 +322,8 @@ var Shive = (function () {
   // HTML5 drag&drop, because the latter does nothing on touch screens.
   var ctr = {
     data: null, ov: {}, dirty: false, drag: null,
-    load: function (refresh) {
-      if (refresh && ctr.dirty && !window.confirm('Discard unsaved changes and rescan?')) return;
+    load: function (refresh, force) {
+      if (refresh && ctr.dirty && !force) { confirm('Discard unsaved changes?', 'The start order or dataset changes you made are lost when rescanning.', function () { ctr.load(true, true); }, 'Discard and rescan'); return; }
       $('#ctr-msg').removeClass('shive-warn').text(refresh ? 'scanning…' : '');
       get('containers', { refresh: refresh ? 1 : 0 }).then(function (r) {
         get('mappings').then(function (m) {
@@ -287,10 +351,10 @@ var Shive = (function () {
              '" onerror="this.outerHTML=\'' + fb.replace(/"/g, '&quot;') + '\'">';
     },
     state: function (c) {
-      return c.missing ? '<span class="shive-pill err">not found</span>' : '<span class="shive-pill ' + (c.running ? 'ok' : 'off') + '">' + (c.running ? 'running' : 'stopped') + '</span>';
+      return c.missing ? '<span class="shive-pill is-err">not found</span>' : '<span class="shive-pill is-' + (c.running ? 'ok' : 'off') + '">' + (c.running ? 'running' : 'stopped') + '</span>';
     },
     renderMap: function () {
-      var rows = ctr.names().map(function (n) {
+      var row = function (n) {
         var c = ctr.data.containers[n], o = ctr.ov[n] || {};
         return '<tr' + (c.override === 'ignore' ? ' class="shive-dim"' : '') + '><td><span class="shive-ctr-cell">' + ctr.icon(c) + '<span><b>' + esc(n) + '</b><br>' + ctr.state(c) + '</span></span></td>' +
           '<td class="shive-mono">' + (c.override === 'ignore' ? '<i>ignored</i>' : c.datasets.map(esc).join('<br>') || '<span class="shive-err">unresolved</span>') +
@@ -298,8 +362,14 @@ var Shive = (function () {
           '<td class="shive-mono shive-hint">' + c.mounts.map(esc).join('<br>') + '</td>' +
           '<td><input type="text" class="ov-ds" data-name="' + esc(n) + '" value="' + esc((o.datasets || []).join(',')) + '" style="width:100%"></td>' +
           '<td><input type="checkbox" class="ov-ignore" data-name="' + esc(n) + '"' + (o.ignore ? ' checked' : '') + '></td></tr>';
-      });
-      $('#ctr-rows').html(rows.join('') || '<tr><td colspan="5">no containers</td></tr>');
+      };
+      // containers Docker does not know (removed, or not created yet) keep their overrides, but
+      // they are not what one looks for here: collapsed below, still in the DOM so Save keeps them
+      var names = ctr.names(), gone = names.filter(function (n) { return ctr.data.containers[n].missing; });
+      $('#ctr-rows').html(names.filter(function (n) { return gone.indexOf(n) < 0; }).map(row).join('') || '<tr><td colspan="5" class="shive-hint">no containers</td></tr>');
+      $('#ctr-missing').html(gone.map(row).join(''));
+      $('#ctr-missing-sum').text(gone.length + (gone.length === 1 ? ' container' : ' containers') + ' not found in Docker (removed, or not created yet) – their settings are kept');
+      $('#ctr-missing-wrap').toggle(gone.length > 0);
     },
     itemHtml: function (c) {
       var o = ctr.ov[c.name] || {}, n = esc(c.name);
@@ -459,25 +529,29 @@ var Shive = (function () {
               (s.important ? 'Important – excluded from pruning. Click to unmark.' : 'Mark as important (never pruned)') +
               '" onclick="Shive.br.star(' + q + ',' + (s.important ? 1 : 0) + ')">' + (s.important ? '★' : '☆') + '</button></td>' +
             '<td class="shive-mono">' + esc(s.name) + '</td><td>' + esc(s.schedule || '–') + '</td><td>' + fmtTs(s.creation) + '</td><td>' + bytes(s.used) + '</td><td>' + bytes(s.referenced) + '</td>' +
-            '<td><span class="buttons-spaced"><input type="button" value="Browse" onclick="Shive.br.open(' + q + ')">' +
-            (isLocal ? ' <input type="button" value="Restore dataset…" onclick="Shive.br.restoreDataset(' + q + ')">' : '') +
-            ' <input type="button" value="Receive as new dataset…" onclick="Shive.br.dr(' + q + ')">' +
-            ' <input type="button" value="Delete…" onclick="Shive.br.del(' + q + ')"></span></td></tr>';
+            '<td class="shive-nowrap">' + ico('folder-open', 'Browse the files', 'Shive.br.open(' + q + ')') + menu([
+              isLocal ? ['Restore the whole dataset…', 'Shive.br.restoreDataset(' + q + ')'] : null,
+              ['Receive as a new dataset…', 'Shive.br.dr(' + q + ')'], ['Delete…', 'Shive.br.del(' + q + ')']]) + '</td></tr>';
         }).join(''));
-      });
+      }).fail(function (x) { $('#b-rows').html('<tr><td colspan="7" class="shive-err">' + esc(errOf(x)) + '</td></tr>'); });
     },
+    out: function (text) { $('#b-out').show(); $('#b-out-pre').text(text); },
     star: function (full, isOn) {
       post('snapshot_flag', { snapshot: full, target: br.cur.target, unset: isOn ? 1 : 0, recursive: 1 })
         .done(function () { br.snaps(); })
         .fail(function (x) { toast((x.responseJSON || {}).error || 'could not change the flag', false); });
     },
     del: function (full) {
-      var rec = window.confirm('Delete ' + full + '\n\nOK = also delete the snapshot of the same name on child datasets (recommended for recursive schedules)\nCancel = only this one dataset - copies on child datasets are then swept by the next retention run');
-      confirm('Delete snapshot?', full + (rec ? ' and its children' : '') + ' will be destroyed permanently. This cannot be undone.', function () {
-        post('snapshot_delete', { snapshot: full, target: br.cur.target, recursive: rec ? 1 : 0, confirm: 1 })
-          .done(function (r) { toast('Snapshot deleted.'); br.snaps(); })
-          .fail(function (x) { var r = x.responseJSON || {}; $('#b-out').show(); $('#b-out-pre').text(r.output || r.error || 'delete failed'); toast('Delete failed – see output.', false); });
-      }, 'Delete permanently');
+      dialog({ title: 'Delete snapshot', body: '<p class="shive-mono">' + esc(full) + '</p>' + choice('dl-rec', [
+          ['1', '<b>This snapshot and the snapshot of the same name on every child dataset</b><br><span class="shive-hint">recommended for recursive schedules</span>', true],
+          ['0', '<b>Only this one dataset</b><br><span class="shive-hint">copies on child datasets are swept by the next retention run</span>']]) +
+          '<p class="shive-err">The snapshot is destroyed permanently. This cannot be undone.</p>',
+        buttons: [{ label: 'Delete permanently', icon: 'trash', cls: 'danger', fn: function (w) {
+          var rec = w.find('input[name=dl-rec]:checked').val();
+          post('snapshot_delete', { snapshot: full, target: br.cur.target, recursive: rec, confirm: 1 })
+            .done(function () { toast('Snapshot deleted.'); br.snaps(); })
+            .fail(function (x) { var r = x.responseJSON || {}; br.out(r.output || r.error || 'delete failed'); toast('Delete failed – see output.', false); });
+        } }] });
     },
     open: function (full) {
       br.closeTree();
@@ -495,11 +569,11 @@ var Shive = (function () {
       get('browse', { path: br.cur.root + br.cur.rel, target: br.cur.target }).done(function (r) {
         $('#b-tree-rows').html(r.entries.map(function (e) {
           var rel = br.cur.rel + '/' + e.name;
-          if (e.child_dataset) return '<tr><td>📦 ' + esc(e.name) + ' <span class="shive-hint">child dataset <span class="shive-mono">' + esc(e.child_dataset) + '</span> – its data is in its own snapshots, not in this one</span></td><td></td><td></td>' +
-            '<td><input type="button" value="Open its snapshots" onclick="Shive.br.jump(\'' + esc(e.child_dataset) + '\')"></td></tr>';
-          return '<tr><td>' + (e.dir ? '<a onclick="Shive.br.cd(\'' + esc(rel) + '\')">📁 ' + esc(e.name) + '</a>' : '📄 ' + esc(e.name)) + '</td><td>' + (e.dir ? '' : bytes(e.size)) + '</td><td>' + fmtTs(e.mtime) + '</td>' +
-            '<td><input type="button" value="Restore…" onclick="Shive.br.restoreDialog(\'' + esc(rel) + '\')"></td></tr>';
-        }).join('') || '<tr><td colspan="4">empty</td></tr>');
+          if (e.child_dataset) return '<tr><td><i class="fa fa-cube shive-dim"></i> ' + esc(e.name) + ' <span class="shive-hint">child dataset <span class="shive-mono">' + esc(e.child_dataset) + '</span> – its data is in its own snapshots, not in this one</span></td><td></td><td></td>' +
+            '<td>' + btn('Open its snapshots', 'Shive.br.jump(\'' + esc(e.child_dataset) + '\')', 'external-link') + '</td></tr>';
+          return '<tr><td>' + (e.dir ? '<a onclick="Shive.br.cd(\'' + esc(rel) + '\')"><i class="fa fa-folder"></i> ' + esc(e.name) + '</a>' : '<i class="fa fa-file-o shive-dim"></i> ' + esc(e.name)) + '</td><td>' + (e.dir ? '' : bytes(e.size)) + '</td><td>' + fmtTs(e.mtime) + '</td>' +
+            '<td>' + ico('undo', 'Restore…', 'Shive.br.restoreDialog(\'' + esc(rel) + '\')') + '</td></tr>';
+        }).join('') || '<tr><td colspan="4" class="shive-hint">empty</td></tr>');
       }).fail(function (x) { toast((x.responseJSON || {}).error || 'browse failed', false); });
     },
     cd: function (rel) { br.cur.rel = rel; br.list(); },
@@ -508,33 +582,65 @@ var Shive = (function () {
       var d = datasets.filter(function (x) { return x.name === br.cur.snapshot.split('@')[0]; })[0];
       return (d && d.mountpoint !== 'none' ? d.mountpoint : '/mnt/user/…') + rel;
     },
+    // The three restore dialogs ask everything at once, with labelled choices. What gets executed is
+    // unchanged: the same ops with the same parameters as before (mode/method/recursive, confirm=1).
     restoreDialog: function (rel) {
-      var dest = prompt('Restore "' + (rel || '/') + '" from ' + br.cur.snapshot + '\n\nDestination path on this server:', br.liveDest(rel));
-      if (!dest) return;
-      var mode = window.confirm('OK = restore AS COPY next to the destination (safe, "<dest>.shive-restore-<timestamp>")\nCancel = OVERWRITE the destination in place (asks again)') ? 'copy' : 'overwrite';
-      var go = function (dry) {
-        $('#b-out').show(); $('#b-out-pre').text('running…');
-        post('restore_file', { snapshot: br.cur.snapshot, target: br.cur.target, path: rel, dest: dest, mode: mode, confirm: 1, dry_run: dry ? 1 : 0 })
-          .done(function (r) { $('#b-out-pre').text(r.output); toast(r.ok ? 'Restore ' + (dry ? 'dry run ' : '') + 'finished.' : 'Restore failed – see output.', r.ok); });
+      var snap = br.cur.snapshot;
+      var run = function (w, dry) {
+        var dest = $.trim(w.find('#rd-dest').val()), mode = w.find('input[name=rd-mode]:checked').val();
+        if (!dest) { toast('Enter a destination path', false); return false; }
+        if (!dry && mode === 'overwrite' && !w.find('#rd-ok').is(':checked')) { toast('Tick the box to confirm overwriting ' + dest, false); return false; }
+        br.out((dry ? 'dry run' : 'restoring') + '…');
+        post('restore_file', { snapshot: snap, target: br.cur.target, path: rel, dest: dest, mode: mode, confirm: 1, dry_run: dry ? 1 : 0 })
+          .done(function (r) { br.out(r.output); toast(r.ok ? 'Restore ' + (dry ? 'dry run ' : '') + 'finished.' : 'Restore failed – see output.', r.ok); })
+          .fail(function (x) { br.out((x.responseJSON || {}).output || errOf(x)); toast('Restore failed – see output.', false); });
       };
-      if (mode === 'overwrite') confirm('OVERWRITE ' + dest + '?', 'Files in the destination will be replaced by the snapshot version (rsync -a, permissions/ownership/timestamps preserved). Run a dry run first?', function () { go(0); }, 'Overwrite now');
-      else go(0);
+      dialog({ title: 'Restore files', body: form([
+          row('From', '<span class="shive-mono">' + esc(snap) + '</span>'),
+          row('Path', '<span class="shive-mono">' + esc(rel || '/') + '</span>'),
+          row('Destination', '<input type="text" id="rd-dest" value="' + esc(br.liveDest(rel)) + '" style="width:100%">', 'a path on this server'),
+          row('How', choice('rd-mode', [
+            ['copy', '<b>As a copy next to it</b><br><span class="shive-hint">written to &lt;destination&gt;.shive-restore-&lt;timestamp&gt; – nothing is overwritten</span>', true],
+            ['overwrite', '<b>Overwrite the destination in place</b><br><span class="shive-hint">files there are replaced by the snapshot version (rsync -a; permissions, ownership and timestamps kept)</span>']]) +
+            '<label class="shive-check" id="rd-ok-wrap"><input type="checkbox" id="rd-ok"> replace the files in the destination</label>')]),
+        buttons: [{ label: 'Dry run', icon: 'flask', fn: function (w) { return run(w, true); } },
+                  { label: 'Restore', icon: 'undo', fn: function (w) { return run(w, false); } }],
+        change: function (w) {
+          var ow = w.find('input[name=rd-mode]:checked').val() === 'overwrite';
+          w.find('#rd-ok-wrap').toggle(ow);
+          w.find('[data-b=1]').toggleClass('danger', ow).html('<i class="fa fa-undo"></i> ' + (ow ? 'Overwrite now' : 'Restore as copy'));
+        } });
     },
     restoreDataset: function (full) {
-      var method = window.confirm('OK = COPY-BACK (rsync --delete from snapshot into the live dataset; keeps all snapshots)\nCancel = ROLLBACK (zfs rollback -r; instant, but DESTROYS every snapshot newer than this one)') ? 'rsync' : 'rollback';
-      var typed = prompt('Full restore of\n' + full + '\nmethod: ' + method + '\n\nLinked containers will be stopped and restarted. ' + (method === 'rollback' ? 'ROLLBACK HAS NO UNDO: every newer snapshot and bookmark is destroyed, and replication of this dataset may need a reset.' : 'A pre-restore snapshot is taken first, so this can be undone.') + '\nType RESTORE to confirm:');
-      if (typed !== 'RESTORE') return;
-      $('#b-out').show(); $('#b-out-pre').text('running – this can take a while…');
-      post('restore_dataset', { snapshot: full, method: method, confirm: 1 }).done(function (r) { $('#b-out-pre').text(r.output); toast(r.ok ? 'Dataset restored.' : 'Restore failed – see output.', r.ok); });
+      var run = function (w, dry) {
+        var method = w.find('input[name=rs-method]:checked').val();
+        if (!dry && w.find('#rs-typed').val() !== 'RESTORE') { toast('Type RESTORE to confirm', false); return false; }
+        br.out((dry ? 'dry run' : 'running – this can take a while') + '…');
+        post('restore_dataset', { snapshot: full, method: method, confirm: 1, dry_run: dry ? 1 : 0 })
+          .done(function (r) { br.out(r.output); toast(r.ok ? (dry ? 'Dry run finished.' : 'Dataset restored.') : 'Restore failed – see output.', r.ok); })
+          .fail(function (x) { br.out((x.responseJSON || {}).output || errOf(x)); toast('Restore failed – see output.', false); });
+      };
+      dialog({ title: 'Restore the whole dataset', body: '<p class="shive-mono">' + esc(full) + '</p>' + choice('rs-method', [
+          ['rsync', '<b>Copy back</b> <span class="shive-hint">(rsync --delete from the snapshot into the live dataset)</span><br><span class="shive-hint">a pre-restore snapshot is taken first, so this can be undone; all snapshots are kept</span>', true],
+          ['rollback', '<b>Rollback</b> <span class="shive-hint">(zfs rollback -r, instant)</span><br><span class="shive-err">no undo: every newer snapshot and bookmark is destroyed, and replication of this dataset may need a reset</span>']]) +
+          '<p>Linked containers are stopped before and started again after the restore.</p>' +
+          form([row('Type RESTORE', '<input type="text" id="rs-typed" autocomplete="off" style="width:10rem">', 'to confirm')]),
+        buttons: [{ label: 'Dry run', icon: 'flask', fn: function (w) { return run(w, true); } },
+                  { label: 'Restore dataset', icon: 'undo', cls: 'danger', fn: function (w) { return run(w, false); } }] });
     },
     dr: function (full) {
-      var to = prompt('Receive backup snapshot\n' + full + '\ninto a NEW local dataset (must not exist yet), e.g. pin/appdata-restored:');
-      if (!to) return;
-      var rec = window.confirm('OK = include child datasets (zfs send -R)\nCancel = only this dataset');
-      confirm('Receive into ' + to + '?', 'The live dataset is not touched. Afterwards swap via zfs rename.', function () {
-        $('#b-out').show(); $('#b-out-pre').text('receiving…');
-        post('restore_dr', { target: br.cur.target, snapshot: full, to: to, recursive: rec ? 1 : 0, confirm: 1 }).done(function (r) { $('#b-out-pre').text(r.output); toast(r.ok ? 'Received.' : 'Failed – see output.', r.ok); });
-      }, 'Receive');
+      dialog({ title: 'Receive as a new dataset', body: '<p class="shive-mono">' + esc(full) + '</p>' + form([
+          row('New local dataset', '<input type="text" id="dr-to" placeholder="e.g. pool/appdata-restored" style="width:100%">', 'must not exist yet'),
+          row('Include', choice('dr-rec', [['1', 'this dataset <b>and its child datasets</b> <span class="shive-hint">(zfs send -R)</span>', true], ['0', 'only this dataset']]))]) +
+          '<p class="shive-hint">The live dataset is not touched. Swap afterwards with zfs rename.</p>',
+        buttons: [{ label: 'Receive', icon: 'download', fn: function (w) {
+          var to = $.trim(w.find('#dr-to').val());
+          if (!to) { toast('Enter the name of the new dataset', false); return false; }
+          br.out('receiving…');
+          post('restore_dr', { target: br.cur.target, snapshot: full, to: to, recursive: w.find('input[name=dr-rec]:checked').val(), confirm: 1 })
+            .done(function (r) { br.out(r.output); toast(r.ok ? 'Received.' : 'Failed – see output.', r.ok); })
+            .fail(function (x) { br.out((x.responseJSON || {}).output || errOf(x)); toast('Failed – see output.', false); });
+        } }] });
     }
   };
 
@@ -542,21 +648,26 @@ var Shive = (function () {
   var log = {
     init: function () {
       get('history').done(function (r) {
-        var h = '<div class="shive-hist">';
+        var h = '';
         $.each(r.history, function (id, x) {
-          var l = x.last;
-          h += '<div class="st-' + esc(x.running ? 'running' : (l ? l.status : 'never')) + '"><h4>' + esc(x.name || id) + ' <span class="shive-mono shive-hint">#' + esc(id) + '</span> ' + (x.running ? badge('running') + ' ' + esc(x.running.phase) : (l ? badge(l.status) : '')) + '</h4>';
+          var l = x.last, stt = x.running ? 'running' : (l ? l.status : 'never');
+          var cls = stt === 'running' ? 'run' : (stt === 'failed' || stt === 'crashed') ? 'bad' : stt === 'warning' ? 'warn' : stt === 'never' ? 'off' : '';
+          var tr = function (k, v) { return '<div class="shive-tile-row"><span class="shive-hint">' + esc(k) + '</span><span>' + v + '</span></div>'; };
+          h += '<div class="shive-tile' + (cls ? ' is-' + cls : '') + '"><div class="shive-tile-head"><span><b>' + esc(x.name || id) + '</b> <span class="shive-mono shive-hint">#' + esc(id) + '</span></span>' +
+            (stt === 'never' ? '<span class="shive-badge idle">never run</span>' : badge(stt)) + '</div>';
+          if (x.running) h += tr('Now', esc(x.running.phase));
           if (l) {
-            h += '<div class="shive-hint">finished ' + esc(fmtIso(l.finished)) + '</div><div class="shive-mono">' + esc(l.snapshot || '–') + '</div>';
-            $.each(l.sends || {}, function (k, v) { h += '<div>' + esc(k) + ': ' + esc(v.status) + (v.finished ? ' ' + esc(fmtIso(v.finished)) : v.reason ? ' (' + esc(v.reason) + ')' : '') + '</div>'; });
-            if (l.containers && l.containers.length) h += '<div class="shive-hint">containers: ' + l.containers.map(esc).join(', ') + '</div>';
-            if (l.resume_failed && l.resume_failed.length) h += '<div class="shive-err">STILL DOWN: ' + l.resume_failed.map(esc).join(', ') + '</div>';
-            (l.errors || []).forEach(function (e) { h += '<div class="shive-err">' + esc(e) + '</div>'; });
-            (l.warnings || []).forEach(function (e) { h += '<div class="shive-warn">' + esc(e) + '</div>'; });
-          } else h += '<div class="shive-hint">never ran</div>';
+            h += tr('Finished', esc(fmtIso(l.finished))) + tr('Snapshot', '<span class="shive-mono">' + esc(l.snapshot || '–') + '</span>');
+            $.each(l.sends || {}, function (k, v) { h += tr(k + ' copy', esc(v.status) + (v.finished ? ' <span class="shive-hint">' + esc(fmtIso(v.finished)) + '</span>' : v.reason ? ' <span class="shive-hint">(' + esc(v.reason) + ')</span>' : '')); });
+            if (l.containers && l.containers.length) h += '<details class="shive-more"><summary>' + l.containers.length + (l.containers.length === 1 ? ' container' : ' containers') + ' stopped and started</summary><span class="shive-hint">' + l.containers.map(esc).join(', ') + '</span></details>';
+            var probs = (l.resume_failed && l.resume_failed.length ? ['<span class="shive-err">STILL DOWN: ' + l.resume_failed.map(esc).join(', ') + '</span>'] : [])
+              .concat((l.errors || []).map(function (e) { return '<span class="shive-err">' + esc(e) + '</span>'; }))
+              .concat((l.warnings || []).map(function (e) { return esc(e); }));
+            if (probs.length) h += '<div class="shive-tile-warn">' + probs.join('<br>') + '</div>';
+          } else if (!x.running) h += '<p class="shive-hint">never ran</p>';
           h += '</div>';
         });
-        $('#log-history').html(h + '</div>');
+        $('#log-history').html(h || '<p class="shive-hint">No runs yet.</p>');
       });
       get('logs').done(function (r) {
         $('#log-select').html(r.logs.map(function (l) { return '<option value="' + esc(l.schedule) + '|' + esc(l.file) + '">' + esc(l.label || l.schedule) + ' – ' + esc(l.file) + ' (' + bytes(l.size) + ')</option>'; }).join('') || '<option>no logs</option>');
@@ -564,7 +675,7 @@ var Shive = (function () {
     },
     view: function () {
       var v = ($('#log-select').val() || '').split('|');
-      get('log', { schedule: v[0], file: v[1] }).done(function (r) { $('#log-content').text(r.content); }).fail(function () { $('#log-content').text('not found'); });
+      get('log', { schedule: v[0], file: v[1] }).done(function (r) { $('#log-content').text(r.content).show(); }).fail(function () { $('#log-content').text('not found').show(); });
     }
   };
 
@@ -581,5 +692,8 @@ var Shive = (function () {
     }
   };
 
-  return { sched: sched, ctr: ctr, br: br, log: log, cfg: cfg };
+  // shared with js/shive-rdx.js (the RDX and Keyring tabs), so the helpers exist once
+  var util = { esc: esc, get: get, post: post, toast: toast, confirm: confirm, fmtTs: fmtTs, bytes: bytes, badge: badge, ago: ago,
+               btn: btn, ico: ico, menu: menu, menuToggle: menuToggle, row: row, form: form, actions: actions, choice: choice, dialog: dialog, errOf: errOf };
+  return { sched: sched, ctr: ctr, br: br, log: log, cfg: cfg, util: util };
 })();

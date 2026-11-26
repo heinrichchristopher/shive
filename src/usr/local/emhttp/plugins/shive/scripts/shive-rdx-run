@@ -1,0 +1,423 @@
+#!/bin/bash
+# shive-rdx-run - backup run for the cartridge in the registered dock.
+#   shive-rdx-run [run] [--no-eject]   back up every share of the inserted cartridge
+#   shive-rdx-run release --cartridge <id> --share <key>   let the brake pass once for that share
+#   shive-rdx-run eject                "cancel and eject": close whatever is open, then eject
+#   shive-rdx-run recover              after a crash: release holds, export, close, unlock button
+#   shive-rdx-run remind               notify about cartridges not inserted for REMIND_DAYS (cron)
+#   --wait: wait for the dock lock instead of giving up (used by the udev trigger)
+#
+# Per share: newest Shive snapshot of the source (held with zfs hold while it is read; a share on
+# a non-ZFS pool is copied live and reported as "without snapshot"), a dry run, the brake, the
+# space forecast, rsync, then a snapshot on the cartridge and removal of the one before the
+# previous - the previous snapshot is never sacrificed. A failed or braked share leaves the other
+# shares alone. Only a fully successful run ejects; otherwise the cartridge stays in the drive,
+# exported and closed, and an alert explains why. Exit: 0 ok/warning, 1 error, 3 brake or space,
+# 75 dock busy.
+set -uo pipefail
+source "$(dirname "$0")/lib/common.sh"
+source "$(dirname "$0")/lib/rdx.sh"
+load_cfg
+# shellcheck disable=SC2034  # read by log() in common.sh
+SCHED="rdx-run"
+CMD="run"; case "${1:-}" in run|release|eject|recover|remind) CMD="$1"; shift;; esac
+NOEJECT=0; CART=""; SHARE=""; WAIT=0
+while [ $# -gt 0 ]; do case "$1" in
+  --no-eject) NOEJECT=1; shift;; --cartridge) CART="$2"; shift 2;; --share) SHARE="$2"; shift 2;;
+  --wait) WAIT=1; shift;;
+  *) die "unknown option $1";; esac; done
+rdx_load
+mkdir -p "$LOG_DIR/rdx" "$RDX_VAR/runs" "$RDX_VAR/release"
+RUN="$RDX_VAR/run"                # tmpfs scratch of the current run; active.json for recover
+EXTRA_RSYNC=()
+# advanced tuning (e.g. --bwlimit=...): extra rsync options from the environment, word-split
+# shellcheck disable=SC2206
+[ -n "${SHIVE_RDX_RSYNC_OPTS:-}" ] && EXTRA_RSYNC=($SHIVE_RDX_RSYNC_OPTS)
+
+human() { awk -v b="${1:-0}" 'BEGIN{split("B KB MB GB TB",u); i=1; while (b>=1000 && i<5) {b/=1000; i++} printf (i==1?"%d %s":"%.1f %s"), b, u[i]}'; }
+enc() { printf '%s' "$1" | sed 's#/#%2F#g'; }
+
+# ---- release / eject / recover -------------------------------------------------------
+cmd_release() {
+  [[ "$CART" =~ ^[0-9a-f]{6}$ ]] || die "--cartridge <id> required"
+  $SHIVE_CLI rdx-model | jq -e --arg c "$CART" --arg k "$SHARE" '.cartridges.shares[$k].cartridges|index($c)!=null' >/dev/null \
+    || die "share '$SHARE' is not on cartridge [$CART]"
+  mkdir -p "$RDX_VAR/release/$CART"; : > "$RDX_VAR/release/$CART/$(enc "$SHARE")"
+  rdx_audit brake-release cartridge="$CART" share="$SHARE"
+  log "brake released once for share $SHARE on [$CART]"
+  echo '{}'
+}
+close_all() {   # export every cartridge pool, close every rdx mapping, unlock the button
+  local p m rc=0
+  for p in $(zpool list -H -o name 2>/dev/null | grep '^rdx-[0-9a-f]\{6\}$'); do zpool export "$p" || { log "cannot export $p"; rc=1; }; done
+  for m in /dev/mapper/rdx-*; do [ -e "$m" ] || continue; cryptsetup close "$(basename "$m")" || { log "cannot close $m"; rc=1; }; done
+  [ -n "$RDX_DOCK_BYID" ] && rdx_button off "$(rdx_dock_dev)"
+  return $rc
+}
+release_holds() {   # from a run's active.json: release holds, destroy our own source snapshots
+  local f="$1" s tag
+  [ -f "$f" ] || return 0
+  tag=$(jq -r '.tag // empty' "$f")
+  for s in $(jq -r '.holds[]?' "$f"); do zfs release "$tag" "$s" >/dev/null 2>&1; done
+  for s in $(jq -r '.own[]?' "$f"); do zfs destroy "$s" >/dev/null 2>&1 && log "removed own source snapshot $s"; done
+}
+cmd_eject() {
+  rdx_lock_dock
+  close_all || die "could not close everything - the cartridge stays in the drive"
+  eject "$(rdx_dock_dev)" || die "eject failed"
+  rdx_audit eject-manual
+  echo '{"ejected":true}'
+}
+cmd_recover() {
+  # Only after a run (or a setup) that died: shive-recover calls this on every GUI page load, and a
+  # cartridge opened on purpose (restore, or by hand) must never be closed behind the user's back.
+  exec 6>"$RDX_VAR/dock.lock"; flock -n 6 || return 0
+  local pid did=0
+  if [ -f "$RUN/active.json" ]; then
+    pid=$(jq -r '.pid // 0' "$RUN/active.json")
+    if ! kill -0 "$pid" 2>/dev/null; then
+      log "recover: the run of $(jq -r .cartridge "$RUN/active.json") (pid $pid) died - cleaning up"
+      # a hard-killed run can leave its rsync child writing into the cartridge - only those go
+      pkill -TERM -f -- "rsync .*$RDX_ALTROOT/" 2>/dev/null && sleep 2
+      release_holds "$RUN/active.json"
+      close_all; rm -rf "$RUN"; did=1
+      notify warning "RDX: recovered after a crash" "A backup run ended without cleaning up. The cartridge was exported and closed; it stays in the drive."
+    fi
+  fi
+  if [ -f "$RDX_VAR/init.json" ] && [ "$(jq -r .phase "$RDX_VAR/init.json")" != FAILED ]; then
+    pid=$(jq -r '.pid // 0' "$RDX_VAR/init.json")
+    if ! kill -0 "$pid" 2>/dev/null; then
+      log "recover: a cartridge setup (pid $pid) died in phase $(jq -r .phase "$RDX_VAR/init.json") - closing it; set the cartridge up again"
+      close_all; jq -c '.phase="FAILED" | .failed_in=(.phase) | .abandoned=true' "$RDX_VAR/init.json" > "$RDX_VAR/init.tmp" && mv "$RDX_VAR/init.tmp" "$RDX_VAR/init.json"; did=1
+    fi
+  fi
+  [ $did = 1 ] || log "recover: nothing to do"
+}
+cmd_remind() {
+  local due; due=$($SHIVE_CLI rdx-remind) || return 0
+  [ "$(jq 'length' <<<"$due")" -gt 0 ] || return 0
+  notify warning "RDX: cartridges waiting to be inserted" \
+    "$(jq -r 'map("\(.label) was last seen \(.days) days ago")|join(", ")' <<<"$due"). Insert them to keep their backups current."
+  log "reminded: $(jq -r 'map(.label)|join(", ")' <<<"$due")"
+}
+
+# ---- the run -------------------------------------------------------------------------
+STATUS="running"; CID=""; LABEL=""; POOL=""; MAP=""; DEV=""; IMPORTED=0; MAPPED=0; LOCKED=0
+EJECTED=0; FORCE_EJECT=0; TERMINATED=0; RSYNC_PID=""; SCRUBBED=0; USED=""; FREE=""
+ERRORS=0; BRAKED=0; NOSPACE=0; WARNINGS=0; SHARES_DONE='{}'; DESTROYED='[]'; MSGS='[]'; REPORT='{}'; ORPHANS='[]'
+START=$(date +%s); BYTES_WRITTEN=0
+# levels: info, warning, error, stop (brake / no space: counted by BRAKED / NOSPACE, not as error)
+msg() { MSGS=$(jq -c --arg l "$1" --arg t "$2" '. + [{level:$l, text:$t}]' <<<"$MSGS"); log "$1: $2"
+        case "$1" in warning) WARNINGS=$((WARNINGS+1));; error) ERRORS=$((ERRORS+1));; esac; }
+active() { jq -c "$@" "$RUN/active.json" > "$RUN/active.tmp" && mv "$RUN/active.tmp" "$RUN/active.json"; }
+share_report() { REPORT=$(jq -c --arg k "$1" --argjson v "$2" '.[$k] = ((.[$k] // {}) + $v)' <<<"$REPORT"); }
+
+finalize() {
+  local text pct="" ej=""
+  trap - EXIT TERM INT
+  [ -n "$RSYNC_PID" ] && kill "$RSYNC_PID" 2>/dev/null && wait "$RSYNC_PID" 2>/dev/null
+  rdx_forget
+  release_holds "$RUN/active.json"
+  if [ $IMPORTED = 1 ]; then
+    USED=$(zpool list -Hp -o allocated "$POOL" 2>/dev/null); FREE=$(zpool list -Hp -o free "$POOL" 2>/dev/null)
+    pct=$(zpool list -H -o capacity "$POOL" 2>/dev/null)
+    if zpool export "$POOL"; then IMPORTED=0; else msg error "could not export $POOL - the cartridge stays in the drive"; fi
+  fi
+  if [ $MAPPED = 1 ] && [ $IMPORTED = 0 ]; then cryptsetup close "$MAP" && MAPPED=0 || msg error "could not close $MAP"; fi
+  [ $LOCKED = 1 ] && rdx_button off "$DEV"
+  [ $TERMINATED = 1 ] && { STATUS="interrupted"; msg error "the run was interrupted"; }
+  if [ "$STATUS" = running ]; then
+    if [ $ERRORS -gt 0 ]; then STATUS=error; elif [ $BRAKED -gt 0 ]; then STATUS=brake
+    elif [ $NOSPACE -gt 0 ]; then STATUS=nospace; elif [ $WARNINGS -gt 0 ]; then STATUS=warning; else STATUS=ok; fi
+  fi
+  if [ -n "$CID" ] && [ "$STATUS" != idle ] && [ "$STATUS" != unknown ] && [ "$STATUS" != array-stopped ]; then
+    jq -nc --arg id "$CID" --argjson ok "$([ "$STATUS" = ok ] || [ "$STATUS" = warning ] && echo true || echo false)" \
+      --arg u "${USED:-}" --arg f "${FREE:-}" --argjson sc "$SCRUBBED" --argjson sh "$SHARES_DONE" --argjson d "$DESTROYED" \
+      '{id:$id, success:$ok, scrubbed:($sc==1), shares:$sh, destroyed:$d} + (if $u != "" then {used:($u|tonumber), free:($f|tonumber)} else {} end)' \
+      | $SHIVE_CLI rdx-run-record || log "could not record the run in cartridges.json"
+  fi
+  if [ $MAPPED = 0 ] && [ $IMPORTED = 0 ] && [ -n "$DEV" ] && [ $NOEJECT = 0 ] && \
+     { [ "$STATUS" = ok ] || [ "$STATUS" = warning ] || [ $FORCE_EJECT = 1 ]; }; then
+    if eject "$DEV"; then EJECTED=1; else msg warning "eject failed - please remove the cartridge by hand"; fi
+  fi
+  jq -nc --arg c "$CID" --arg l "$LABEL" --arg s "$STATUS" --argjson st "$START" --argjson en "$(date +%s)" \
+    --argjson sh "$REPORT" --argjson m "$MSGS" --argjson ej "$EJECTED" --arg pct "$pct" --argjson sc "$SCRUBBED" --argjson w "$BYTES_WRITTEN" \
+    --argjson o "$ORPHANS" \
+    '{cartridge:$c, label:$l, status:$s, started:$st, finished:$en, shares:$sh, messages:$m, ejected:($ej==1),
+      fill:$pct, scrubbed:($sc==1), bytes_written:$w, orphans:$o}' > "$RUN/summary.json"
+  [ -n "$CID" ] && cp "$RUN/summary.json" "$RDX_VAR/runs/$CID.json"
+  case "$STATUS" in
+    idle) ;;
+    ok|warning)
+      ej="ejected"; [ $EJECTED = 1 ] || ej="not ejected"
+      text="$(human "$BYTES_WRITTEN") written in $(( ($(date +%s) - START + 59) / 60 )) min, cartridge ${pct:-?} full, $ej."
+      [ "$STATUS" = warning ] && text="$text $(jq -r '[.[]|select(.level=="warning")|.text]|join(" ")' <<<"$MSGS")"
+      text="$text $(set_hints)"
+      if [ "$STATUS" = warning ]; then notify warning "RDX $LABEL: backup done with warnings" "$text"
+      elif [ "${NOTIFY_ON_SUCCESS:-yes}" = yes ]; then notify normal "RDX $LABEL: backup done" "$text"; fi;;
+    unknown|retired|array-stopped|skipped) ;;   # notified where it was decided
+    *)
+      text="$(jq -r '[.[]|select(.level!="info")|.text]|join(" ")' <<<"$MSGS")"
+      notify alert "RDX ${LABEL:-cartridge}: $STATUS - the cartridge stays in the drive" "$text";;
+  esac
+  log "run finished: $STATUS"
+  rm -f "$RUN/active.json"
+  case "$STATUS" in ok|warning|idle|unknown|retired|array-stopped|skipped) exit 0;; brake|nospace) exit 3;; *) exit 1;; esac
+}
+# "photos-2 has not been seen for 94 days - please insert it next"
+set_hints() {
+  $SHIVE_CLI rdx-model | jq -r --arg c "$CID" '
+    .cartridges as $m | [ $m.shares[] | select(.cartridges|index($c)) | .cartridges[] | select(. != $c) ] | unique
+    | map($m.cartridges[.] | select(.state=="active"))
+    | map(if .last_success == 0 then "\(.label) has no backup yet - please insert it next."
+          else "\(.label): last backup \(((now - .last_success)/86400)|floor) days ago." end) | join(" ")'
+}
+
+newest_snapshot() {   # newest shive-<hex>-DDMMYYYY-HHMM snapshot of a dataset
+  zfs list -H -o name -s creation -t snapshot -d 1 "$1" 2>/dev/null | sed 's/.*@//' \
+    | grep -E '^shive-[0-9a-f]{6}-[0-9]{8}-[0-9]{4}(-[0-9]{2})?$' | tail -1 || true
+}
+rsync_opts() {   # <rules-file> <inplace>
+  # P /.zfs: never touch the snapshot directory on the cartridge. SELinux labels are meaningless
+  # on a backup and cannot be set or removed everywhere (rsync then fails with 23): -x keeps them
+  # from being sent, Px keeps the receiver from trying to remove the ones the target already has.
+  OPTS=(-aHAX --numeric-ids --no-human-readable --delete --delete-excluded --filter="P /.zfs"
+        --filter="-x security.selinux" --filter="Px security.selinux" --filter="merge $1")
+  [ "$2" = true ] && OPTS+=(--inplace --no-whole-file)
+  OPTS+=("${EXTRA_RSYNC[@]}")
+}
+# rsync_pass <share> <src> <dst> <phase> <type>  - one real copy; sets files, bytes (globals of the
+# caller via dynamic scope) and adds to BYTES_WRITTEN. Returns 1 after reporting an error.
+rsync_pass() {
+  local k="$1" src="$2" dst="$3" rc tx
+  active '.phase = $p' --arg p "$4"
+  # 6>&- 8>&-: rsync must not inherit the dock/keyring locks - after a hard kill of this script an
+  # orphaned rsync would otherwise keep them, and recover would think a run is still active
+  LC_ALL=C rsync "${OPTS[@]}" --stats "$src" "$dst/" > "$RUN/sync.out" 2> "$RUN/sync.err" 6>&- 8>&- &
+  RSYNC_PID=$!; wait "$RSYNC_PID"; rc=$?; RSYNC_PID=""
+  [ $TERMINATED = 1 ] && return 1
+  if [ $rc = 24 ] && [ "$5" = path ]; then log "$k: some files vanished while copying (live share)"
+  elif [ $rc != 0 ]; then msg error "$k: rsync failed ($rc): $(tail -2 "$RUN/sync.err" | tr '\n' ' ') - no new snapshot, the previous one is intact"; share_report "$k" '{"status":"error"}'; return 1; fi
+  files=$(sed -n 's/^Number of files: .*reg: \([0-9]*\).*/\1/p' "$RUN/sync.out" | head -1)
+  [ -n "$files" ] || files=$(sed -n 's/^Number of files: \([0-9]*\).*/\1/p' "$RUN/sync.out" | head -1)
+  bytes=$(sed -n 's/^Total file size: \([0-9]*\) bytes.*/\1/p' "$RUN/sync.out" | head -1)
+  tx=$(sed -n 's/^Total transferred file size: \([0-9]*\) bytes.*/\1/p' "$RUN/sync.out" | head -1)
+  BYTES_WRITTEN=$((BYTES_WRITTEN + ${tx:-0}))
+}
+run_share() {   # <share-key>
+  local k="$1" sh type ds path dst_ds dst src snap own=0 rules brake verdict rc out fill files bytes csnap old cs \
+        children rel t0 nnew nchg free_json
+  rel="$RDX_VAR/release/$CID/$(enc "$k")"; t0=$(date +%s)
+  sh=$(jq -c --arg k "$k" '.cartridges.shares[$k]' <<<"$MODEL")
+  type=$(jq -r .source.type <<<"$sh"); ds=$(jq -r .source.dataset <<<"$sh"); path=$(jq -r .source.path <<<"$sh")
+  dst_ds="$POOL/$k"
+  if ! dataset_exists "$dst_ds"; then zfs create -p "$dst_ds" || { msg error "$k: cannot create $dst_ds"; share_report "$k" '{"status":"error"}'; return; }
+    msg info "$k: new on this cartridge - first run, brake suspended"; fi
+  dst=$(zfs get -H -o value mountpoint "$dst_ds")
+  # ---- source
+  if [ "$type" = zfs ]; then
+    dataset_exists "$ds" || { msg error "$k: source dataset $ds does not exist"; share_report "$k" '{"status":"error"}'; return; }
+    [ "$(zfs get -H -o value mounted "$ds")" = yes ] || { msg error "$k: source dataset $ds is not mounted"; share_report "$k" '{"status":"error"}'; return; }
+    children=$(zfs list -H -o name -r "$ds" 2>/dev/null | tail -n +2 | tr '\n' ' ')
+    [ -n "$children" ] && msg warning "$k: child datasets are not part of this share's snapshot and are not backed up (${children% }) - add them as shares of their own"
+    snap=$(newest_snapshot "$ds")
+    if [ -z "$snap" ]; then
+      snap=$(snap_name "shive-$CID-" "$ds")
+      zfs snapshot "$ds@$snap" || { msg error "$k: cannot snapshot $ds"; share_report "$k" '{"status":"error"}'; return; }
+      own=1; active '.own += [$s]' --arg s "$ds@$snap"
+    fi
+    zfs hold "shive-rdx-$CID" "$ds@$snap" >/dev/null 2>&1 && active '.holds += [$s]' --arg s "$ds@$snap" \
+      || msg warning "$k: could not hold $ds@$snap - Shive's retention might remove it during the run"
+    src="$(zfs get -H -o value mountpoint "$ds")/.zfs/snapshot/$snap/"
+    [ -d "$src" ] || { msg error "$k: snapshot directory $src is not accessible"; share_report "$k" '{"status":"error"}'; return; }
+    share_report "$k" "$(jq -nc --arg s "$ds@$snap" --argjson o "$own" '{source:$s, consistent:true, own_snapshot:($o==1)}')"
+  else
+    [ -d "$path" ] || { msg error "$k: source $path is not available"; share_report "$k" '{"status":"error"}'; return; }
+    src="${path%/}/"
+    share_report "$k" "$(jq -nc --arg s "$path" '{source:$s, consistent:false}')"
+  fi
+  # ---- assignment table and rules (only for shares spread over several cartridges)
+  rules="$RUN/$(enc "$k").rules"; : > "$rules"
+  if [ "$(jq '.cartridges|length' <<<"$sh")" -gt 1 ]; then
+    free_json=$(jq -c --arg c "$CID" --argjson f "$(zpool list -Hp -o free "$POOL")" '[.cartridges.cartridges|to_entries[]|{key, value:(if .key==$c then $f else .value.free end)}]|from_entries' <<<"$MODEL")
+    out=$($SHIVE_CLI rdx-coverage "$k" --free "$free_json" --write) || { msg error "$k: cannot update the assignment table"; share_report "$k" '{"status":"error"}'; return; }
+    [ "$(jq '.unmappable|length' <<<"$out")" -gt 0 ] && msg warning "$k: directories whose names cannot be assigned are not backed up: $(jq -r '.unmappable|join(", ")' <<<"$out")"
+    $SHIVE_CLI rdx-rules "$k" "$CID" > "$rules" || { msg error "$k: cannot build the rules"; share_report "$k" '{"status":"error"}'; return; }
+  fi
+  rsync_opts "$rules" "$(jq -r .inplace <<<"$sh")"
+  # ---- dry run + brake
+  LC_ALL=C rsync "${OPTS[@]}" --dry-run --itemize-changes --out-format='%i %l %n' "$src" "$dst/" > "$RUN/dry.out" 2> "$RUN/dry.err" 6>&- 8>&-; rc=$?
+  if [ $rc != 0 ] && [ $rc != 24 ]; then msg error "$k: dry run failed (rsync $rc): $(tail -2 "$RUN/dry.err" | tr '\n' ' ')"; share_report "$k" '{"status":"error"}'; return; fi
+  brake=$($SHIVE_CLI rdx-brake "$k" "$CID" --dest "$dst" < "$RUN/dry.out") || { msg error "$k: brake evaluation failed"; share_report "$k" '{"status":"error"}'; return; }
+  verdict=$(jq -r .verdict <<<"$brake")
+  share_report "$k" "$(jq -c '{brake:{verdict, deleted_files, deleted_pct, changed_files, changed_pct, new_files, first_run, reasons, top}}' <<<"$brake")"
+  if [ "$verdict" = stop ] && [ -e "$rel" ]; then
+    rm -f "$rel"; verdict=released; rdx_audit brake-released cartridge="$CID" share="$k"
+    msg warning "$k: brake ($(jq -r '.reasons|join(", ")' <<<"$brake")) passed once, as released in Shive"
+  fi
+  if [ "$verdict" = stop ]; then
+    BRAKED=$((BRAKED+1))
+    msg stop "$k: BRAKE - nothing written. $(jq -r '.reasons|join(", ")' <<<"$brake"). Most affected: $(jq -r '[.top[:10][]|"\(.dir) (-\(.deleted) ~\(.changed))"]|join(", ")' <<<"$brake"). Release it once in Shive if this was intended, or cancel and check the source."
+    share_report "$k" '{"status":"brake"}'; return
+  fi
+  [ "$verdict" = warn ] && msg warning "$k: $(jq -r '.reasons|join(", ")' <<<"$brake") (warn only)"
+  # ---- space
+  nnew=$(jq -r .new_bytes <<<"$brake"); nchg=$(jq -r .changed_new_bytes <<<"$brake")
+  fill=$($SHIVE_CLI rdx-fill "$(zpool list -Hp -o size "$POOL")" "$(zpool list -Hp -o allocated "$POOL")" "$nnew" "$nchg")
+  share_report "$k" "$(jq -c '{forecast_pct:.pct}' <<<"$fill")"
+  case "$(jq -r .state <<<"$fill")" in
+    stop) NOSPACE=$((NOSPACE+1)); msg stop "$k: not enough space - the cartridge would be $(jq -r .pct <<<"$fill") % full afterwards. The set needs another cartridge."; share_report "$k" '{"status":"nospace"}'; return;;
+    warn) msg warning "$k: the cartridge will be $(jq -r .pct <<<"$fill") % full - the set needs another cartridge soon";;
+  esac
+  # ---- the real run
+  rsync_pass "$k" "$src" "$dst" "sync $k" "$type" || return
+  # A live share (no snapshot) may change while it is copied. Further passes copy only the
+  # difference; once a dry run finds nothing left to do, the copy matches a moment in which nothing
+  # changed. Each pass goes through the brake again, measured against the previous pass.
+  if [ "$type" = path ]; then
+    local pass=1 settled=false max="${RDX_LIVE_MAX_PASSES:-5}" pbrake
+    while [ "$pass" -lt "$max" ]; do
+      LC_ALL=C rsync "${OPTS[@]}" --dry-run --itemize-changes --out-format='%i %l %n' "$src" "$dst/" > "$RUN/dry.out" 2> "$RUN/dry.err" 6>&- 8>&-
+      [ -s "$RUN/dry.out" ] || { settled=true; break; }
+      pbrake=$($SHIVE_CLI rdx-brake "$k" "$CID" --dest "$dst" --totals "$(jq -nc --argjson f "${files:-0}" --argjson b "${bytes:-0}" '{files:$f, bytes:$b}')" < "$RUN/dry.out") \
+        || { msg error "$k: brake evaluation failed in pass $((pass + 1))"; share_report "$k" '{"status":"error"}'; return; }
+      if [ "$(jq -r .verdict <<<"$pbrake")" = stop ]; then
+        BRAKED=$((BRAKED+1))
+        msg stop "$k: BRAKE in pass $((pass + 1)) - the share changed massively during the run ($(jq -r '.reasons|join(", ")' <<<"$pbrake")). No new snapshot, the previous one is intact."
+        share_report "$k" "$(jq -c '{status:"brake", brake:{verdict, deleted_files, deleted_pct, changed_files, changed_pct, reasons, top}}' <<<"$pbrake")"; return
+      fi
+      pass=$((pass + 1))
+      rsync_pass "$k" "$src" "$dst" "sync $k pass $pass" "$type" || return
+    done
+    [ "$settled" = true ] || { LC_ALL=C rsync "${OPTS[@]}" --dry-run --itemize-changes --out-format='%i %l %n' "$src" "$dst/" > "$RUN/dry.out" 2>/dev/null 6>&- 8>&-; [ -s "$RUN/dry.out" ] || settled=true; }
+    share_report "$k" "$(jq -nc --argjson p "$pass" --argjson s "$settled" '{passes:$p, settled:$s}')"
+    if [ "$settled" = true ]; then
+      msg warning "$k: copied from the live share without a snapshot; $pass pass(es), nothing changed at the end"
+    else
+      msg warning "$k: copied from the live share without a snapshot and still changing after $pass passes - the copy is not consistent"
+    fi
+  fi
+  # ---- snapshot on the cartridge; keep it plus exactly one predecessor
+  csnap=$(snap_name "shive-$CID-" "$dst_ds")
+  zfs snapshot "$dst_ds@$csnap" || { msg error "$k: copied, but the snapshot on the cartridge failed"; share_report "$k" '{"status":"error"}'; return; }
+  old=$(zfs list -H -o name -s creation -t snapshot -d 1 "$dst_ds" | sed 's/.*@//' | grep "^shive-$CID-" | head -n -2 || true)
+  for cs in $old; do zfs destroy "$dst_ds@$cs" || msg warning "$k: could not remove the old snapshot $cs"; done
+  SHARES_DONE=$(jq -c --arg k "$k" --argjson f "${files:-0}" --argjson b "${bytes:-0}" --arg s "$csnap" '.[$k]={files:$f, bytes:$b, snapshot:$s}' <<<"$SHARES_DONE")
+  share_report "$k" "$(jq -nc --arg s "$csnap" --argjson f "${files:-0}" --argjson b "${bytes:-0}" --argjson d "$(( $(date +%s) - t0 ))" '{status:"ok", snapshot:$s, files:$f, bytes:$b, seconds:$d}')"
+  log "$k: done (${files:-0} files, $(human "${bytes:-0}"))"
+}
+orphans() {   # datasets on the cartridge that no share of this cartridge explains
+  local d rel known confirmed parent skip
+  known=$(jq -r --arg c "$CID" '.cartridges.shares|to_entries[]|select(.value.cartridges|index($c))|.key' <<<"$MODEL")
+  confirmed=$(jq -r --arg c "$CID" '.cartridges.cartridges[$c].orphans_confirmed[]?' <<<"$MODEL")
+  local reported=()
+  while IFS= read -r d; do
+    rel="${d#"$POOL"/}"; skip=0
+    while IFS= read -r parent; do [ -n "$parent" ] && { [ "$parent" = "$rel" ] || [[ "$parent" == "$rel"/* ]]; } && skip=1; done <<<"$known"
+    for parent in "${reported[@]}"; do [[ "$rel" == "$parent"/* ]] && skip=1; done
+    [ $skip = 1 ] && continue
+    reported+=("$rel")
+    if grep -qxF -- "$rel" <<<"$confirmed"; then
+      zfs destroy -r "$d" && { DESTROYED=$(jq -c --arg k "$rel" '. + [$k]' <<<"$DESTROYED"); msg info "removed orphaned dataset $rel (confirmed)"; } \
+        || msg warning "could not remove orphaned dataset $rel"
+    else
+      ORPHANS=$(jq -c --arg k "$rel" '. + [$k]' <<<"$ORPHANS")
+      msg warning "orphaned dataset $rel: its share is no longer on this cartridge - the data stays until you confirm the deletion in Shive"
+    fi
+  done < <(zfs list -H -o name -r "$POOL" 2>/dev/null | tail -n +2)
+}
+
+cmd_run() {
+  exec 6>"$RDX_VAR/dock.lock"
+  if [ $WAIT = 1 ]; then flock -w 900 6 || { log "the RDX dock stayed busy - run not started"; exit 75; }
+  else flock -n 6 || { log "the RDX dock is busy - run not started"; exit 75; }; fi
+  rm -rf "$RUN"; mkdir -p "$RUN"; chmod 700 "$RUN"
+  # shellcheck disable=SC2034  # LOG_FILE is read by log() in common.sh
+  LOG_FILE="$LOG_DIR/rdx/run-$(ts_now).log"
+  trap finalize EXIT
+  trap 'TERMINATED=1; [ -n "$RSYNC_PID" ] && kill "$RSYNC_PID" 2>/dev/null; exit 143' TERM INT
+  local insp content cart st gen cgen prof t i
+  # right after an insertion the medium is there but its partitions may not be yet
+  DEV=$(rdx_dock_dev)
+  for ((i = 0; i < 20; i++)); do
+    [ "$(lsblk -bdno SIZE "$DEV" 2>/dev/null | head -1)" -gt 0 ] 2>/dev/null || break
+    [ -e "$DEV-part2" ] && break
+    udevadm settle -t 2 2>/dev/null; sleep 1
+  done
+  insp=$(rdx_inspect)
+  [ "$(jq -r .present <<<"$insp")" = true ] || { STATUS=idle; log "$(jq -r .reason <<<"$insp")"; exit 0; }
+  DEV=$(rdx_dock_dev)
+  content=$(jq -r .content <<<"$insp")
+  if [ "$content" != registered ]; then
+    STATUS=unknown; notify normal "RDX: new cartridge" "The cartridge in the dock is not set up for Shive ($content). Set it up in Shive - it stays in the drive."
+    exit 0
+  fi
+  CID=$(jq -r .cartridge <<<"$insp"); LABEL=$(jq -r .label <<<"$insp"); POOL="rdx-$CID"; MAP="rdx-$CID"
+  # shellcheck disable=SC2034
+  LOG_FILE="$LOG_DIR/rdx/$CID-$(ts_now).log"
+  jq -nc --arg c "$CID" --arg t "shive-rdx-$CID" --argjson p "$$" '{cartridge:$c, tag:$t, pid:$p, holds:[], own:[], phase:"precheck"}' > "$RUN/active.json"
+  if [ "$(jq -r .state <<<"$insp")" = retired ]; then
+    STATUS=retired; notify warning "RDX $LABEL: retired cartridge" "This cartridge was retired in Shive and is not backed up any more. It stays in the drive."; exit 0
+  fi
+  if ! array_started; then
+    STATUS=array-stopped; FORCE_EJECT=1; notify warning "RDX $LABEL: array stopped" "No backup while the array is stopped - the cartridge is ejected."; exit 0
+  fi
+  st=$($SHIVE_CLI rdx-keystore-status)
+  [ "$(jq -r .backup_allowed <<<"$st")" = true ] || { msg error "key store not usable: $(jq -r '[.checks[]|select(.level=="red")|.msg]|join("; ")' <<<"$st")"; exit 1; }
+  [ "$(jq -r .level <<<"$st")" = yellow ] && msg warning "key store: $(jq -r '[.checks[]|select(.level=="yellow")|.msg]|join("; ")' <<<"$st")"
+  if [ -e "$RDX_VAR/restore-mode" ]; then STATUS=skipped; notify normal "RDX $LABEL: no backup" "Restore mode is active - nothing was written."; exit 0; fi
+  # The keyring tab is open (it touches keyring.open every 30 s): a cartridge inserted for a keyring
+  # action must not start a backup. The cartridge stays; "Start backup" in the RDX tab runs it later.
+  if [ -f "$RDX_VAR/keyring.open" ] && [ $(( $(date +%s) - $(stat -c %Y "$RDX_VAR/keyring.open") )) -lt 90 ]; then
+    STATUS=skipped; notify normal "RDX $LABEL: no backup" "The keyring is open in the WebGUI - nothing was written. Start the backup from the RDX tab when you are done."; exit 0
+  fi
+  exec 8>"$RDX_VAR/keys.lock"; flock -n 8 || { STATUS=skipped; notify normal "RDX $LABEL: no backup" "A keyring action is running - insert the cartridge again afterwards."; exit 0; }
+  for t in cryptsetup zpool zfs rsync eject jq; do command -v "$t" >/dev/null || { msg error "RDX not available: '$t' is missing"; exit 1; }; done
+  cart=$($SHIVE_CLI rdx-cart-get "$CID")
+  KEY="$RDX_KEYSTORE/keys/$(jq -r .luks_uuid <<<"$cart").key"
+  [ -f "$KEY" ] || { msg error "the key file for $LABEL is missing in the key store - regenerate it with the passphrase (keyring)"; exit 1; }
+  MODEL=$($SHIVE_CLI rdx-model)
+  rdx_button on "$DEV" && LOCKED=1 || msg warning "could not lock the eject button"
+  # ---- passphrase rotation pending and a window open? switch the cartridge first
+  prof=$(jq -r .profile <<<"$cart"); gen=$(jq -r --arg p "$prof" '.profiles.profiles[$p].generation' <<<"$MODEL"); cgen=$(jq -r .profile_generation <<<"$cart")
+  if [ "$cgen" -lt "$gen" ]; then
+    if rdx_rotation_get "$prof"; then
+      if rdx_cart_rotate "$CID" "$DEV-part2" "$KEY" "$cart" "$gen" >/dev/null; then msg info "passphrase rotated to generation $gen"
+      else msg warning "passphrase rotation failed - the cartridge keeps its old passphrase"; fi
+      rdx_forget
+    else
+      msg info "passphrase rotation pending (no rotation window open)"
+    fi
+  fi
+  # ---- open + import
+  active '.phase = "open"'
+  [ ! -e "/dev/mapper/$MAP" ] || { msg error "/dev/mapper/$MAP is already open - run 'shive-rdx-run recover' first"; exit 1; }
+  cryptsetup open --key-file "$KEY" "$DEV-part2" "$MAP" || { msg error "cannot unlock $LABEL with its key file"; exit 1; }
+  MAPPED=1
+  [ -z "$(zpool list -H -o name,altroot 2>/dev/null | awk -v a="$RDX_ALTROOT" '$2==a')" ] || { msg error "another pool is imported at $RDX_ALTROOT"; exit 1; }
+  rdx_ensure_compat
+  zpool import -d /dev/mapper -R "$RDX_ALTROOT" "$POOL" || { msg error "cannot import $POOL"; exit 1; }
+  IMPORTED=1
+  [ "$(zpool list -H -o health "$POOL")" = ONLINE ] || { msg error "$POOL is $(zpool list -H -o health "$POOL") - nothing written"; exit 1; }
+  # ---- shares
+  local k
+  while IFS= read -r k; do
+    [ -n "$k" ] || continue
+    [ $TERMINATED = 1 ] && break
+    run_share "$k"
+  done < <(jq -r --arg c "$CID" '.cartridges.shares|to_entries[]|select(.value.cartridges|index($c))|.key' <<<"$MODEL")
+  orphans
+  # ---- scrub when due (after the shares, so the new data is verified too)
+  if [ $TERMINATED = 0 ] && $SHIVE_CLI rdx-scrub-due "$CID"; then
+    active '.phase = "scrub"'
+    log "scrub of $POOL"
+    if zpool scrub -w "$POOL"; then
+      SCRUBBED=1
+      zpool status "$POOL" | grep 'No known data errors' >/dev/null || msg error "scrub found errors on $LABEL: $(zpool status "$POOL" | sed -n 's/^errors: //p')"
+    else msg warning "scrub could not run"; fi
+  fi
+}
+
+case "$CMD" in
+  run) cmd_run;; release) cmd_release;; eject) cmd_eject;; recover) cmd_recover;; remind) cmd_remind;;
+esac

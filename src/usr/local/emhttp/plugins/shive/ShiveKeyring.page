@@ -1,0 +1,19 @@
+Menu="Shive:7"
+Title="Keyring"
+Tabs="true"
+Markdown="false"
+---
+<?php require_once '/usr/local/emhttp/plugins/shive/include/head.php';
+$rdxJsV = @filemtime('/usr/local/emhttp/plugins/shive/js/shive-rdx.js') ?: time(); ?>
+<div class="shive" id="shive-keyring">
+  <p class="shive-hint"><i class="fa fa-info-circle"></i> While this tab is open, an inserted cartridge is not backed up, so you can work on its keys. Passphrases are never stored on this server and are shown only once, when they are created.</p>
+  <div id="kr-store" class="shive-section">loading…</div>
+  <div class="shive-section"><div class="shive-section-head"><h3><i class="fa fa-key"></i> Passphrase profiles</h3><a class="shive-btn" onclick="ShiveRDX.prof.newForm()"><i class="fa fa-plus"></i> New profile</a></div>
+    <div id="kr-profile-panel"></div>
+    <table class="shive-table shive-compact"><thead><tr><th>Profile</th><th>Passphrase kept at</th><th>Cartridges</th><th>Created</th><th>Verified</th><th></th></tr></thead><tbody id="kr-profiles"></tbody></table></div>
+  <div class="shive-section"><div class="shive-section-head"><h3><i class="fa fa-lock"></i> Cartridge keys</h3><span class="shive-hint">actions need the cartridge in the dock</span></div>
+    <div id="kr-cart-panel"></div>
+    <table class="shive-table shive-compact"><thead><tr><th>Cartridge</th><th>Key file</th><th>Passphrase</th><th>Header backup</th><th>Notes</th><th></th></tr></thead><tbody id="kr-carts"></tbody></table></div>
+</div>
+<script src="/plugins/shive/js/shive-rdx.js?v=<?=$rdxJsV?>"></script>
+<script>$(function(){ ShiveRDX.kr.init(); });</script>

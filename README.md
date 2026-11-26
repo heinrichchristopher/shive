@@ -407,8 +407,9 @@ More detail in [`docs/TESTING.md`](docs/TESTING.md).
 
 ## Known limitations
 
-- **Docker Compose stacks** are stopped and started container by container, not in the stack's
-  dependency order.
+- **Docker Compose stacks**: Shive does not read the stack's `depends_on`. Containers are stopped
+  and started one by one, in the start order set in the Containers tab (unordered ones first,
+  alphabetically) - put the containers of a stack into the sequence to keep their dependencies.
 - **Bind mounts through `/mnt/user`** can only be resolved if the same path exists on a pool.
   Otherwise, the manual entry in the Containers tab helps.
 - **Multiple source datasets in one schedule** land as `<target>/<last-path-component>` - those
@@ -449,7 +450,7 @@ src/usr/local/emhttp/plugins/shive/
   scripts/lib/{common,guard-none,guard-docker}.sh
   event/{started,docker_started,stopping_svcs,unmounting_disks}   Unraid array lifecycle hooks
 docs/ARCHITECTURE.md            design, decisions and every bug found along the way
-docs/TESTING.md                 how to test on a live box without risking data
+docs/TESTING.md                 manual tests on a live box, RDX on the production server, verification log
 test/                           stateful zfs/docker/ssh simulator + the regression suite
 icons/                          logo sources (colour = plugin manager/README, line-art = Settings page + dashboard tile)
 ```
@@ -511,6 +512,6 @@ cp -a /src /work && cd /work
 PATH=$PWD/test:$PATH bash test/run.sh'
 ```
 
-Known: under Podman on macOS the test "dataset restore rsync rc=0, .zfs preserved" fails, because
-`rsync -X` cannot set `security.selinux` extended attributes inside the Podman VM (rsync exits with
-code 23). The restored content is correct. Check the name of a failing test before assuming a regression.
+Known: under Podman (macOS and Linux) the test "dataset restore rsync rc=0, .zfs preserved" fails,
+because `rsync -X` cannot set `security.selinux` extended attributes in the container (rsync exits
+with code 23). The restored content is correct. Check the name of a failing test before assuming a regression.

@@ -1,11 +1,17 @@
 #!/usr/bin/env python3
-# findmnt -no SOURCE,FSTYPE -T <path>  -> longest matching fake-zfs mountpoint
+# findmnt -no SOURCE,FSTYPE -T <path>  -> longest matching fake-zfs mountpoint.
+# /tmp/fakefindmnt.json {"<path prefix>": "<source> <fstype>"} adds non-ZFS mounts (array disks,
+# btrfs/xfs pools); the longest prefix of either kind wins.
 import sys, json, os
-s = json.load(open('/tmp/fakezfs.json'))
+s = json.load(open('/tmp/fakezfs.json')) if os.path.exists('/tmp/fakezfs.json') else {'ds': {}}
+extra = json.load(open('/tmp/fakefindmnt.json')) if os.path.exists('/tmp/fakefindmnt.json') else {}
 p = sys.argv[-1]
-best=None
-for n,d in s['ds'].items():
-    m=d['props']['mountpoint']
-    if p==m or p.startswith(m+'/'):
-        if best is None or len(m)>len(best[1]): best=(n,m)
-print(f"{best[0]} zfs" if best else "/dev/sda1 ext4")
+best = None
+for n, d in s['ds'].items():
+    m = d['props']['mountpoint']
+    if p == m or p.startswith(m + '/'):
+        if best is None or len(m) > len(best[1]): best = ("%s zfs" % n, m)
+for m, src in extra.items():
+    if p == m or p.startswith(m.rstrip('/') + '/'):
+        if best is None or len(m) > len(best[1]): best = (src, m)
+print(best[0] if best else "/dev/sda1 ext4")

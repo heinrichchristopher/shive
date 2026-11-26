@@ -797,3 +797,374 @@ Notes:
   `rsync -X` failing with `lsetxattr ... security.selinux: Operation not supported` inside the VM
   (rsync exit code 23, so the restore reports rc=1). The restored content and the container resume
   are correct. It is not a product bug as far as observed.
+
+## Same-day re-releases were not installed (2026-11-26, found in the Unraid VM)
+
+The `.plg` installed the package with `upgradepkg --install-new`. Unraid's `upgradepkg` skips a
+package that it considers older than the installed one, decided by `sort -V` on the full package
+names - and `sort -V` ranks `shive-2026.11.26a-noarch-1` *below* `shive-2026.11.26-noarch-1`
+("Skipping package ... (newer version already installed)"). A letter-suffix release would have
+shown the new version in the plugin list while the old code kept running. Fixed with
+`--reinstall`: the MD5 check before it still guarantees the right file, at boot nothing is
+installed anyway, and on an update the package is now always replaced (including removal of files
+the new version no longer has). Pinned by a static check in `run.sh`. No suffixed release had been
+published yet.
+
+## Settings tab renamed to Options (2026-11-26)
+
+Unraid's language packs translate page titles they know: with the German pack the "Settings" tab
+showed up as "Einstellungen" while every other Shive tab stayed English. "Options" is not in the
+dictionary (neither are "Keyring" and "RDX"); the file is still `ShiveSettings.page`.
+
+## RDX module: data model (phase 1, 2026-11-26)
+
+Encrypted cold backup of selected shares to RDX cartridges (LUKS2 + ZFS, backup starts when a
+cartridge is inserted). Built in phases on `test`; everything sits behind `ENABLED='no'` in
+`rdx.cfg` until the trigger exists. This entry records the data model and the decisions behind it.
+
+- **Files.** Flash, metadata only: `/boot/config/plugins/shive/rdx/rdx.cfg` (single-quoted
+  `KEY='value'`, validated like `shive.cfg`), `profiles.json`, `cartridges.json`. No passphrase,
+  key file or verifier ever goes to the flash; they belong in the user-chosen key store (phase 2).
+  Runtime state: `/var/local/shive/rdx/`. `include/rdx.php` owns all of it; shell scripts reach it
+  only via `cli.php rdx-*`.
+- **One write path.** `rdx_update(fn)` takes an flock, hands both documents to `fn`, normalises and
+  validates the whole model, and writes only the files whose content changed (flash wear). An
+  invalid result writes nothing.
+- **Ids.** Cartridges and profiles get 6-hex ids from the same `used_ids` list as schedules
+  (`shive_new_id`). A cartridge's own snapshot tag `shive-<id>-...` therefore never collides with a
+  schedule's retention prefix.
+- **Share = backup unit.** Keyed by the dataset path it gets on every cartridge of its set
+  (`rdx-<cartridge-id>/<key>`, 1-3 ZFS-safe components). Source is a ZFS dataset or a path below
+  `/mnt` (non-ZFS shares are backed up live, without a snapshot - decided 2026-11-26). Sources must
+  not overlap. Shares can be added or removed at any time; nothing about a cartridge depends on them.
+- **Assignment table, "every path exactly once".** A share with several cartridges maps each
+  top-level directory to one cartridge of its set; a directory that is too big is marked `split`
+  and its subdirectories are mapped instead. Validation forbids a key inside another key, a split
+  directory assigned as a whole, and targets outside the set. Loose files (at the root or directly
+  inside a split directory) always go to the set's first cartridge, so they need no entry. New
+  directories are assigned to the cartridge with the most free space (`rdx_plan_assign`), vanished
+  ones are dropped (`cli.php rdx-coverage --write`).
+- **Rules.** `rdx_rules(share, cartridge)` emits an rsync merge file (first match wins): this
+  cartridge's directories, the split parents it needs, then `- /*/` (first cartridge, keeps loose
+  files) or `- /*`. `--delete-excluded` removes everything else from the cartridge. rsync treats a
+  backslash as an escape only in patterns that contain a wildcard, and every `/***` pattern does, so
+  `\ * ? [` are always escaped there; a bare `+ /dir/` is escaped only if the name itself contains
+  `*?[`. The suite proves "exactly once" with real rsync on names with spaces, `*`, `[x]`, `\`, a
+  leading `-`, umlauts and numeric names.
+- **Two-phase handover.** Reassigning a directory records `{from, to, state: copying}`. The old
+  cartridge keeps including it until the new one has had a good run with it (`released`); only then
+  does the old cartridge let `--delete-excluded` remove it, and the entry disappears after that run.
+  The brake ignores these directories on both sides. Moving it back before it arrived cancels the
+  handover.
+- **Numeric keys.** PHP turns array keys like `"2024"` into integers and `json_encode` writes
+  `[0 => ...]` as a list. Every map in the model is cast to an object before encoding
+  (`rdx_objectify`); a test pins `"2024"` and `"0"` as directory names.
+- **Brake.** Parsed from the dry run (`%i %l %n`). Deleted files are counted against the file count
+  on the cartridge after the last good run, changed data against its bytes. rsync prints the new
+  size for a changed file and 0 for a deletion (preflight finding), so the old size is read from
+  the cartridge. New files never count; the fill forecast (`rdx_fill`, 85 % warn / 90 % stop,
+  worst case: new + changed bytes, deletions free nothing while the previous snapshot exists)
+  covers growth. No totals = first run = brake suspended.
+- **ZFS compatibility file.** Unraid 7.4.1 ships only `grub2` in `/usr/share/zfs/compatibility.d`,
+  so `compatibility=openzfs-2.1-linux` fails there (found in the Unraid VM). Shive will install the
+  upstream feature list to `/etc/zfs/compatibility.d` (phase 3). The pool still imports without the
+  file; `zpool status` then only warns. The `zpool` fake fails like Unraid when the file is missing.
+
+## RDX module: key store, profiles, rotation (phase 2, 2026-11-26)
+
+`scripts/shive-rdx-keys` is the only way RDX secrets change (CLI now, WebGUI later); crypto
+helpers live in `scripts/lib/rdx.sh`, decisions in `include/rdx.php` via `cli.php rdx-*`.
+
+- **Secrets only through stdin.** A passphrase is read as one line into the unexported shell
+  variable `RDX_PASS` and handed to cryptsetup with the builtin `printf` - never as an argument,
+  never in the environment. The fake cryptsetup refuses (rc 99) when a known secret shows up in
+  argv or env. One slip was caught while writing it: returning the generated passphrase with
+  `jq --arg p "$RDX_PASS"` would have put it into jq's argv; it now goes to jq on stdin.
+  Passphrases are piped *without* a newline, which is byte-identical to typing them (preflight).
+- **Key store.** `store-create --pool P` makes `P/shive-keystore` on a ZFS pool (else
+  `/mnt/P/shive-keystore`), dirs 0700, files 0600, and writes `/boot/config/shares/<share>.cfg`
+  with `shareExport="-"` / `shareExportNFS="-"` before Unraid can create the share with its
+  defaults. The file has the same 20 keys in the same order as the ones Unraid generates (checked
+  against real 7.3.2 files), with `shareUseCache="only"` and `shareCachePool=<pool>` so the mover
+  never moves the key store to the array (`"no"` for an array disk). A store on the flash needs `--flash-ok`.
+  `store-move` copies, compares SHA-256 of every file, switches `rdx.cfg`, deletes the old files,
+  destroys the old dataset only if it has no snapshots and otherwise reports them (they still hold
+  the keys).
+- **Traffic light** (`rdx_keystore_status`): flash (red / yellow when accepted), reachable (array
+  started, dirs present), encrypted (ZFS native encryption, or every vdev from `zpool status -P`
+  - or the `findmnt` source for non-ZFS paths - has a `crypt` layer in `lsblk -nso TYPE`; unknown =
+  yellow), not exported (share cfg, live `smb-shares.conf`, `/etc/exports`; a missing cfg is red
+  because Unraid would export with defaults), no foreign snapshots (yellow). Red = no backup.
+  Verified with a real ZFS-on-LUKS pool in the Unraid VM.
+- **Never snapshotted by Shive.** `shive_protected_datasets()` (config.php reads `rdx.cfg`
+  itself, so config.php does not depend on rdx.php) is added to `exclude_datasets` of every
+  recursive schedule above it at load time (listed in the derived `exclude_auto`) and removed
+  again in `shive_strip_derived()` - whatever the GUI sends back, it is never persisted, so moving
+  the store leaves no stale exclusion. A schedule on or inside the store is rejected. The existing
+  "send each dataset separately" path then keeps it off every target, too.
+- **Diceware.** EFF large list reduced to a-x words: 6,500 words, 12.67 bits each, so 8 words
+  (101 bits; 7 would be 88.7) - computed from `RDX_ENTROPY_BITS = 90`, not hard-coded. Own
+  passphrases: < 50 bits refused, < 90 warned, characters outside `[a-x0-9 ]` warned (other
+  keyboard layouts), leading/trailing/double spaces refused.
+- **Confirm before anything exists.** `profile-new` / `rotate-start` park the passphrase in RAM
+  (`/var/local/shive/rdx/pending/<token>`, 0600, 15 min) and print it once together with two
+  random word positions; `profile-confirm` needs those words (or the whole passphrase if it has
+  fewer than two) and only then creates the verifier (16 MiB LUKS2, concept KDF, self-tested
+  right after creation) and the profile. The pending passphrase is deleted on success.
+- **Rotation.** Confirming a rotation replaces the verifier, bumps the profile's `generation`,
+  and keeps the new passphrase in `/var/local/shive/rdx/rotation/<profile>.pass` until
+  `ROTATION_HOURS`; an `at` job deletes it at the end of the window (reads also check the expiry,
+  tmpfs drops it on reboot). `cart-rotate` adds the new passphrase via the key file, kills the old
+  slot and records the new slot (real numbering checked in the VM: slots 0,1 -> 0,2), renews the
+  header backup and stores the LUKS epoch it matches. "Rotation pending" = cartridge generation <
+  profile generation. A window can be reopened with the current passphrase (checked against the
+  verifier).
+- **Other keyslot actions.** `cart-reprofile` (target profile's passphrase, verified first),
+  `cart-verify` (against the cartridge's own slot; also verifies the profile when the cartridge is
+  on its current generation), `cart-keyfile` (emergency after losing the store: the passphrase
+  authorises a new key file, the old key file's slot is killed), `cart-header`. Each action only
+  works on the cartridge actually in the registered dock (matched by LUKS UUID) and writes an
+  `audit.log` line with ids and slots, never a secret.
+
+## RDX module: setup wizard and retire (phase 3, 2026-11-26)
+
+`scripts/shive-rdx-init` (dock-list, dock-register, inspect, cartridge) and
+`scripts/shive-rdx-retire`. CLI for now; the WebGUI wizard (phase 6) drives the same commands.
+
+- **Only the registered dock.** The device is always `/dev/disk/by-id/<DOCK_BYID>` from
+  `rdx.cfg`, never an argument. `dock-register` accepts whole `usb-*` disks only and refuses the
+  Unraid boot device. `inspect` classifies the medium: none / empty / foreign / unknown LUKS /
+  registered (active or retired).
+- **One confirmation, everything checked first.** `--confirm` must repeat the label. Before the
+  first destructive step: label shape, dock lock, key store traffic light, the passphrase against
+  the profile's verifier (exit 2), content (an active registered cartridge is never overwritten -
+  only after `shive-rdx-retire`; a retired one may be set up again), size, a free altroot (no
+  pool imported there, directory empty) and a dry run of the model change
+  (`rdx-cart-register --dry-run`), so a bad share definition cannot cost a formatted cartridge.
+- **State machine with rollback.** WIPE, PARTITION, INFO_FS, KEYFILE, LUKS, PASSPHRASE, HEADER,
+  OPEN, POOL, DATASETS, RECOVERY, EXPORT, REGISTER, with the phase in
+  `/var/local/shive/rdx/init.json`. Any failure (`trap EXIT`) destroys the pool, closes the
+  mapping, unmounts the info partition, wipes partitions and table, deletes the new key file and
+  header backup and logs `cart-init-failed`; the cartridge is registered last, together with the
+  shares it was set up for, in one model update. The suite forces a failure in each phase;
+  the VM did it for real (missing compatibility file -> POOL).
+- **Keyslots.** Slot 0 = 4 KiB key file (`keys/<luks-uuid>.key`), slot 1 = the profile's
+  passphrase, both with the concept KDF; the passphrase slot is self-tested right after adding it.
+- **Info partition.** exFAT `RDX-INFO` with `RECOVERY.txt` (live-stick steps, the profile's
+  *location*, never a secret) and `cartridge.json`. English, like the rest of Shive.
+- **wipefs needs -f on partitions** (found in the VM): an exFAT boot sector looks like a nested DOS
+  partition table, and `wipefs -a` refuses it ("Use the --force option"). That would have broken
+  every setup over a vendor-formatted or retired cartridge and `retire --wipe`, and the preflight's
+  cleanup. Partitions are wiped with `-af`; the fake wipefs refuses like the real one.
+- **udevadm settle after partprobe**: partition links disappear asynchronously; without it a
+  caller could still see `-part2` right after a wipe.
+- **Writes are checked.** `rdx_write_if_changed` used `shive_atomic_write`, which ignores a failed
+  `rename()` - a register step could have "succeeded" without writing. It now throws and
+  `rdx_update` returns the error (the suite makes the final write fail and expects a full rollback).
+- **Retire.** Record kept (`state=retired`), label free, cartridge leaves every set, its
+  directories become unassigned, key file and header backup are deleted. Refused while a share
+  would be left without a cartridge. `--wipe` additionally erases the inserted cartridge.
+- **Compatibility file** shipped as `include/zfs-compat/openzfs-2.1-linux`; the `.plg` copies it
+  to `/etc/zfs/compatibility.d` at every boot unless the system has one, and the wizard re-checks.
+  In the VM every active feature of a freshly created cartridge pool was within that list.
+
+## RDX module: the backup run (phase 4, 2026-11-26)
+
+`scripts/shive-rdx-run` (run, release, eject, recover). The trigger that starts it on insertion
+is phase 5; until then it is started by hand.
+
+- **Order of checks** (nothing is opened before all pass): something in the dock, a registered
+  active cartridge (unknown: "set it up", stays; retired: notice, stays), array started (else
+  notice + eject, as the concept says), key store not red, restore mode off, no keyring action
+  (the run holds the keyring lock while it runs), tools present, key file present.
+- **Per share**: the newest `shive-<hex>-DDMMYYYY-HHMM` snapshot of the source dataset is held
+  with `zfs hold shive-rdx-<id>` while it is read (an own snapshot `shive-<cartridge-id>-...` is
+  made and removed if there is none); a non-ZFS share is copied live and flagged "not
+  consistent". Multi-cartridge shares first update the assignment table (`rdx-coverage --write`,
+  free space per cartridge from the model plus the live value), then build the rules. Dry run ->
+  brake -> fill forecast -> rsync -> snapshot on the cartridge -> destroy everything older than the
+  previous snapshot. Child datasets of a share source are not in its snapshot; that is reported.
+  A braked, full or failed share leaves the other shares alone.
+- **Outcome.** ok/warning: export, close, unlock, eject, notification with amount, duration, fill
+  level and hints for the other cartridges of the sets. brake/nospace/error/interrupted: export,
+  close, unlock, the cartridge stays, alert with the reasons (brake: thresholds and the ten most
+  affected directories). Exit 0 / 3 (brake, space) / 1 / 75 (dock busy). Summary in
+  `/var/local/shive/rdx/runs/<id>.json`, log in `/var/log/shive/rdx/`, model updated in one
+  `rdx-run-record` call (totals as the next brake reference, handover state, usage, scrub).
+- **"Release once"** (`release --cartridge --share`) leaves a flag in RAM that the next run
+  consumes for exactly that share. **eject** closes whatever is open and ejects ("cancel and
+  eject"). **recover** stops leftover rsync processes writing into the altroot, releases the
+  holds and removes own source snapshots recorded in `run/active.json`, exports, closes, unlocks.
+- **Live shares are copied in passes** (Christopher's idea, 2026-11-26). Without a snapshot the
+  first pass can take hours while files change. Further passes copy only the difference, until a
+  dry run finds nothing left (`settled`) or `LIVE_MAX_PASSES` (default 5, 1-10) is reached. Each
+  further pass goes through the brake again, measured against the previous pass (`rdx-brake
+  --totals`), so a mass change during the run still stops it before the snapshot. The
+  notification says either "nothing changed at the end" or "still changing after N passes" (the
+  decision of 2026-11-26 to always notify about live copies stands). Limit: rsync's quick check
+  compares size and whole-second mtimes, so a same-size rewrite within the same second is not
+  seen - "settled" is a strong hint, not a guarantee. ZFS shares are read from a snapshot and
+  need no second pass.
+- **Retention vs. holds.** `shive-prune` now skips a held snapshot with a log line instead of
+  failing ("kept for now: held"); it goes on the next prune. The send path is unchanged.
+- **rsync details.** `--filter='P /.zfs'` (never touch the snapshot directory on the target),
+  `--filter='-x security.selinux' --filter='Px security.selinux'`: with `-x` alone the receiver
+  still tries to *remove* the label from the target and fails with rc 23 where that is not
+  allowed (found in the Podman container; the same cause as the known restore-test failure).
+  `--no-human-readable` so `--stats` numbers parse. A file with new mtime but same content counts
+  as changed (rsync rewrites it, ZFS allocates new blocks) - as in the concept.
+- **Locks and children.** rsync runs with `6>&- 8>&-`: after a hard kill of the run an orphaned
+  rsync inherited the dock lock and `recover` thought a run was still active (found by the
+  kill -9 test). Same rule as `9>&-` for Shive's own background commands.
+- **Verified in the Unraid VM** (virtual USB cartridge, real ZFS source, real rsync): content of
+  the cartridge identical to the source snapshot, brake on a ransomware-like change with the
+  cartridge left in the drive, release, second snapshot with the previous one still browsable.
+  QEMU's USB disk does not support locking the eject button (the run warns and continues); the
+  real dock is still to be checked.
+
+## RDX: findings with the real dock (2026-11-26)
+
+Tandberg RDX dock (USB 1a5a:0006) with a 1 TB cartridge, passed through to the Unraid 7.4.1 VM.
+
+- udev: `ID_SERIAL=TANDBERG_RDX_007821060549-0:0` (instance suffix included, like QEMU's USB disks),
+  `ID_SERIAL_SHORT=007821060549`, by-id `usb-TANDBERG_RDX_007821060549-0:0`, removable=1.
+  The block device reports `events: media_change` with the kernel's default polling (2 s), so
+  insert/remove should arrive as udev change events - still to be watched with a human at the dock.
+- SMART: `-d sat` fails ("unsupported scsi opcode"); `-d scsi` answers ("SMART Health Status:
+  OK"). `rdx_smart` tries scsi, then sat.
+- Eject lock: `eject -i on|off` fails ("CD-ROM lock door command failed: Invalid argument" - a
+  CD-ROM ioctl on a SCSI disk). `sg_prevent --prevent=1 / --allow` (sg3_utils, shipped with
+  Unraid) is accepted; `rdx_button` uses it and falls back to `eject -i`. Whether the button is
+  really locked needs someone pressing it (preflight hw step, now testing sg_prevent).
+- Throughput through USB passthrough, rsync + ZFS (zstd) + LUKS: 128 MB/s write (965 GB in about
+  2.1 h), scrub 132 MB/s. Base for the run timeouts.
+
+## RDX module: the trigger (phase 5, 2026-11-26)
+
+- **udev rule** `/etc/udev/rules.d/99-shive-rdx.rules`, generated from `rdx.cfg` only while RDX is
+  enabled and a dock is registered (`rdx_udev_rule`; written at every boot by the `.plg`, removed on
+  uninstall, rewritten by `rdx-enable` and `dock-register`). It matches the dock by `ID_SERIAL`
+  and fires on `change` with `DISK_MEDIA_CHANGE=1` (insert and removal; a partprobe/BLKRRPART change
+  does not carry it, so Shive's own partitioning cannot trigger itself), on `change` with
+  `SYNTH_ARG_SHIVERDX=1` (a synthetic uevent: `echo "change <uuid> SHIVERDX=1" >
+  /sys/block/sdX/uevent` - starts a backup without re-inserting; the kernel prefixes extra variables
+  of synthetic events with `SYNTH_ARG_` and refuses names with an underscore, so
+  `DISK_MEDIA_CHANGE=1` cannot be faked - both found on the VM), and on `add` (the dock appears with
+  a cartridge in it).
+- **`shive-rdx-trigger`** is all udev runs: no output, a 10-second merge of repeated events, and
+  `echo "shive-rdx-run --wait" | at now`, detached from the udev worker. The queued run waits for
+  the dock lock (`--wait`, up to 15 min) and then inspects what is actually in the drive; a removal
+  ends as an idle run without a notification. Because the eject at the end of a successful run is
+  itself a removal event, a cartridge inserted while a run was finishing is still picked up.
+- **Readiness.** Right after an insertion the medium is there but its partitions may not be: the
+  run waits up to 20 s (`udevadm settle`) for `-part2` before it inspects.
+- **Array stop** (`event/stopping_svcs`): SIGTERM to a running RDX run first, up to 60 s for its
+  finalize (export, close, unlock; the cartridge stays with an "interrupted" alert), then the
+  existing handling of `shive-run`.
+- **Crash recovery.** `shive-recover` (boot, array start, every job, every Shive page load) calls
+  `shive-rdx-run recover`, which acts only on evidence: a `run/active.json` whose pid is dead, or
+  an `init.json` of a setup that died. A cartridge opened on purpose (restore, by hand) is never
+  closed behind the user's back. RDX run logs are capped like the others.
+- **Reminders.** With RDX enabled and `REMIND_DAYS` > 0 the cron file gets a daily
+  `shive-rdx-run remind`; a cartridge not inserted for that many days (counted from setup if it
+  never was) is mentioned at most once a week (`reminded` in cartridges.json).
+- **Verified with the real dock** (passed through to the Unraid VM): the generated rule fired on a
+  synthetic insert event, the queued run reported the blank cartridge ("set it up") and left it in;
+  after setup a second event ran the backup of the real 1 TB cartridge, `sg_prevent` locked the
+  button without complaint, and the dock ejected the cartridge at the end. The physical eject
+  produced a genuine kernel media-change event, the trigger queued a run, and that run found no
+  medium and ended quietly. With a person at the dock (2026-11-26, details in TESTING.md): a
+  physical insert raises `change` + `DISK_MEDIA_CHANGE=1` and started the backup; the button is
+  refused while a run holds the lock (orange flash) and works again after a braked run.
+
+## RDX module: WebGUI (phase 6, 2026-11-26)
+
+Two tabs, `ShiveRDX.page` ("RDX") and `ShiveKeyring.page` ("Keyring"); "Options" moved to the end.
+Both load `js/shive-rdx.js`, which uses the helpers `shive.js` now exports as `Shive.util`
+(escape, GET, POST with CSRF, toast, confirm) - no second copy of them.
+
+- **API** (`api.php`, `rdx_*` ops): one overview read (`op=rdx`: settings, dock, key store traffic
+  light, profiles with rotation state, cartridges with key file fingerprint, header backup,
+  warnings and the last run, shares with their assignment table); everything that changes something
+  is POST + CSRF. Scripts are started with `proc_open` and an argument array (no shell), a
+  passphrase goes to their stdin and nowhere else; the API returns the script's JSON or its last
+  `FATAL:` line, and 409 when a passphrase or confirmation did not match.
+- **Never a secret in a response** except a newly generated passphrase, once, from `profile-new`
+  / `rotate-start`. Key files appear only as the first 16 hex digits of their SHA-256. The header
+  backup download is a form POST with the CSRF token.
+- **Free text never reaches an onclick attribute** - handlers get an index into the last overview
+  or a 6-hex id; every value shown goes through `esc()`.
+- **Keyring open = no backup**: the Keyring tab POSTs `rdx_keyring_ping` every 30 s; a run sees a
+  fresh `/var/local/shive/rdx/keyring.open` (< 90 s), skips the backup with a notice and leaves
+  the cartridge in, so keys can be worked on; "Start backup now" runs it afterwards.
+- **Setup wizard in the RDX tab**: inspect -> label, shares (existing or new), profile + passphrase
+  (or "new profile just for this cartridge", whose freshly confirmed passphrase is used directly)
+  -> summary -> type the label -> run -> header backup download, sticker, first backup.
+- **Assignment editor**: per directory a cartridge select (a move starts the two-phase handover),
+  split/join a directory; when splitting, every existing subdirectory keeps the cartridge the
+  directory had, so nothing moves until reassigned.
+- **Run summary** now lists orphaned datasets explicitly, so the tab can offer "delete it on the
+  next backup" (`orphans_confirmed`).
+- History & Logs lists RDX run logs; the dashboard tile shows one line per cartridge (last backup,
+  problems, fill level) under the schedules.
+
+### Phase 6 layout rework (after the first look in a browser)
+
+The first version used Unraid's `dl/dt/dd` form rows and plain `<input type=button>`s. On a wide
+screen that put every label right-aligned in a wide left column with a large gap under it (one
+setting took most of a screen height), rendered every action as a big orange uppercase button, and
+the traffic light used the bare class names `green/yellow/red`, **which Unraid styles itself** (the
+"connected" pill stretched across the page, a green oval instead of a dot). Reworked:
+
+- status bar of chips (automatic backup, dock, key store, current run) plus three actions; the
+  "automatic backup" chip is the switch;
+- the attention box only shows what needs a decision: one row per braked/failed share with its
+  button, one per orphan; run messages already covered by a row or by the key store chip are
+  filtered out (by the prefixes `shive-rdx-run` writes: `<share>:` and `key store:`);
+- one tile per cartridge (status, last backup, fill bar, profile, shares, warnings), rare actions in
+  a "..." menu; shares and keys as compact tables with icon buttons; RDX settings collapsed in a
+  `<details>` grid; the key store move form opens on click;
+- own primitives in `shive.css` (`shive-form` grid, `shive-btn`, `shive-ico`, `shive-menu`,
+  `shive-chip`, `shive-tile`), traffic light `shive-light-ok/warn/err`. A check in `test/rdx.sh`
+  rejects Unraid's colour class names in the RDX JS/CSS.
+
+Unraid detail found on the way: `plugin install X.plg` refuses with "not re-installing same plugin"
+when X is the installed file itself (`/boot/config/plugins/shive.plg`); install a test build from a
+copy (`/tmp/shive.plg`), and with `forced` if its version sorts lower than the installed one.
+
+## WebGUI: one design language for every tab (2026-11-26)
+
+The RDX layout became the layout of every Shive tab.
+
+- **Shared primitives, one implementation**: `Shive.util` (`shive.js`) builds buttons, icon
+  buttons, the "..." menu, form grids, radio choices and the modal dialog; `shive-rdx.js` uses them
+  instead of its own copies. `shive.css` holds the matching classes (`shive-section`,
+  `shive-statusbar`, `shive-tile`, `shive-form`, `shive-toolbar`, `shive-choice`, `shive-modal`).
+- **Schedules**: one tile per schedule (status, last run, when, datasets - long lists collapse to
+  "+N more" - containers, copies), Run/Edit plus a menu; the editor is one grid with group headings.
+- **Containers**: Save/Rescan in a status bar; containers Docker does not know are collapsed in a
+  block below the table but stay in the DOM, so Save keeps their overrides.
+- **Snapshots & Restore**: toolbar, compact table, Browse icon + menu. The restore and delete
+  questions are **in-page dialogs with labelled choices** instead of `window.confirm`/`prompt`
+  ("OK = copy, Cancel = overwrite" was an accident waiting to happen). The ops and their parameters
+  are unchanged; every restore dialog also offers the dry run the API always supported. Overwriting
+  files in place needs an extra tick, a dataset restore still needs RESTORE typed.
+- **History & Logs**: run tiles; **Options**: grouped form grid.
+
+Unraid CSS traps found while doing it (all verified against Unraid 7.4.1's stylesheets):
+
+- `span.warn` gets a yellow background and `display:block; width:100%`; `.green/.red`, `.warning`,
+  `.failed` are colour rules. State modifiers are therefore always `is-ok/is-warn/is-err/is-run/
+  is-off/is-bad` (`shive-light-ok` …); a check in `test/rdx.sh` rejects bare ones on chips, tiles,
+  tags, pills, lights and bars.
+- `select` is `width:100%` (Unraid's dl/dd rows limit it) - `.shive select{width:auto}`.
+- `.content` has `overflow-x:auto`, which clips anything absolutely positioned at the panel edge:
+  the "..." menu is `position:fixed`, placed from the button's rect, opens upwards when there is no
+  room below, and closes on scroll (it would drift away from its button).
+- Theme colours: `--background-color` / `--text-color` exist in all four themes and are what the
+  menu and the dialog use.
+
+The layout was checked with headless Chromium against Unraid's real stylesheets (copied from the
+test VM) and the regression suite's state, in the white and black themes, including open menus and
+every restore dialog.
+
