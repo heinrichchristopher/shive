@@ -10,11 +10,43 @@ def die(m): print(m, file=sys.stderr); sys.exit(1)
 def tick(s): s['clock'] += 60; return s['clock']
 def mp(name): return '/mnt/' + name
 def new_guid(): return int.from_bytes(os.urandom(7), 'big')
+def inherited_mp(s, name):
+    # real ZFS: a child without its own mountpoint mounts at <parent mountpoint>/<leaf>. For the
+    # implicit pools that is exactly /mnt/<name>; for device pools it follows the altroot.
+    if '/' in name:
+        parent, leaf = name.rsplit('/', 1)
+        if parent in s['ds']:
+            return s['ds'][parent]['props']['mountpoint'].rstrip('/') + '/' + leaf
+    return mp(name)
+def mpof(s, name):
+    d = s['ds'].get(name)
+    return d['props'].get('mountpoint', mp(name)) if d else mp(name)
+def pool_ro(s, name):
+    return (s.get('pools') or {}).get(name.split('/')[0], {}).get('readonly', False)
+def ro_check(s, name):
+    if pool_ro(s, name): die(f"cannot modify '{name}': pool is read-only")
 def ds_new(s, name, props=None):
-    p = {'mountpoint': mp(name), 'encryption': 'off', 'readonly': 'off', 'canmount': 'on'}
+    p = {'mountpoint': inherited_mp(s, name), 'encryption': 'off', 'readonly': 'off', 'canmount': 'on'}
     if props: p.update(props)
-    s['ds'][name] = {'props': p, 'snaps': {}, 'snapprops': {}, 'bms': {}, 'guids': {}, 'bmguids': {}, 'token': '-'}
-    if p.get('canmount') != 'off': os.makedirs(p['mountpoint'], exist_ok=True)
+    s['ds'][name] = {'props': p, 'snaps': {}, 'snapprops': {}, 'bms': {}, 'guids': {}, 'bmguids': {}, 'token': '-', 'holds': {}}
+    if p.get('canmount') != 'off' and p['mountpoint'] not in ('none', 'legacy'): os.makedirs(p['mountpoint'], exist_ok=True)
+def du(path):
+    tot = 0
+    for root, dirs, files in os.walk(path):
+        if '.zfs' in dirs: dirs.remove('.zfs')
+        for f in files:
+            try: tot += os.lstat(os.path.join(root, f)).st_size
+            except OSError: pass
+    return tot
+def on_device_pool(s, name): return name.split('/')[0] in (s.get('pools') or {})
+def used_of(s, n):
+    if not on_device_pool(s, n): return 1000
+    d = s['ds'][n]
+    return du(d['props']['mountpoint']) if d['props'].get('canmount') != 'off' and os.path.isdir(d['props']['mountpoint']) else 0
+def avail_of(s, n):
+    if not on_device_pool(s, n): return 10**9
+    r = subprocess.run(['zpool', 'get', '-Hp', '-o', 'value', 'free', n.split('/')[0]], capture_output=True, text=True)
+    return int(r.stdout.strip() or 0)
 def children(s, name, depth=None):
     out=[]
     for n in s['ds']:
@@ -23,7 +55,7 @@ def children(s, name, depth=None):
             if depth is None or d <= depth: out.append(n)
     return sorted(out)
 def snapdir_copy(name, snap):
-    m = mp(name)
+    st = load(); m = mpof(st, name)
     if not os.path.isdir(m): return
     dst = os.path.join(m, '.zfs', 'snapshot', snap)
     os.makedirs(dst, exist_ok=True)
@@ -32,13 +64,16 @@ def snapdir_copy(name, snap):
         srcp = os.path.join(m, e)
         if os.path.isdir(srcp) and os.path.ismount(srcp): continue
         # skip child dataset mountpoints
-        if os.path.isdir(srcp) and any(x == m + '/' + e for x in [mp(c) for c in load()['ds']]):
+        if os.path.isdir(srcp) and any(x == m + '/' + e for x in [mpof(st, c) for c in st['ds']]):
             os.makedirs(os.path.join(dst, e), exist_ok=True); continue   # real zfs: empty dir at a child mountpoint
         if os.path.isdir(srcp): shutil.copytree(srcp, os.path.join(dst,e), dirs_exist_ok=True)
         else: shutil.copy2(srcp, dst)
 a = sys.argv[1:]
 if not a: die('usage')
 cmd = a[0]; s = load()
+# failure injection: /tmp/fakezfs.fail lists subcommands that fail (one per line)
+if os.path.exists('/tmp/fakezfs.fail') and cmd in open('/tmp/fakezfs.fail').read().split():
+    die(f'fake zfs: injected failure in {cmd}')
 def flags(args, opts_with_val):
     f={}; rest=[]; i=0
     while i < len(args):
@@ -68,7 +103,8 @@ if cmd == 'list':
         for n in names:
             d=s['ds'][n]
             if typ == 'filesystem':
-                rows.append({'name': n, 'creation': 0, 'mountpoint': d['props']['mountpoint'], 'mounted': 'yes' if d['props'].get('canmount')!='off' and os.path.isdir(d['props']['mountpoint']) else 'no', 'used': 1000, 'avail': 10**9, 'encryption': d['props']['encryption'], 'referenced': 1000})
+                u = used_of(s, n)
+                rows.append({'name': n, 'creation': 0, 'mountpoint': d['props']['mountpoint'], 'mounted': 'yes' if d['props'].get('canmount')!='off' and os.path.isdir(d['props']['mountpoint']) else 'no', 'used': u, 'avail': avail_of(s, n), 'available': avail_of(s, n), 'encryption': d['props']['encryption'], 'referenced': u, 'readonly': d['props'].get('readonly', 'off'), 'canmount': d['props'].get('canmount', 'on')})
             elif typ == 'snapshot':
                 for sn, c in d['snaps'].items():
                     row = {'name': f'{n}@{sn}', 'creation': c, 'used': 100, 'referenced': 1000, 'clones': '-', 'guid': d.get('guids', {}).get(sn, '-')}
@@ -87,6 +123,7 @@ elif cmd == 'snapshot':
     for spec in rest:
         dsn, sn = spec.split('@')
         if dsn not in s['ds']: die(f"cannot open '{dsn}': dataset does not exist")
+        ro_check(s, dsn)
         for n in (children(s, dsn) if '-r' in f else [dsn]):
             if sn in s['ds'][n]['snaps']: die(f"cannot create snapshot '{n}@{sn}': dataset already exists")
             targets.append((n, sn))
@@ -97,14 +134,24 @@ elif cmd == 'snapshot':
 elif cmd == 'destroy':
     f, rest = flags(a[1:], [])
     t = rest[0]
+    ro_check(s, t.split('@')[0].split('#')[0])
     if '@' in t:
         dsn, sn = t.split('@')
+        if dsn not in s['ds']: die(f"could not find any snapshots to destroy; check snapshot names.")
         for n in (children(s, dsn) if '-r' in f else [dsn]):
-            s['ds'][n]['snaps'].pop(sn, None); s['ds'][n].get('guids', {}).pop(sn, None); shutil.rmtree(os.path.join(mp(n),'.zfs','snapshot',sn), ignore_errors=True)
+            if s['ds'][n].get('holds', {}).get(sn): die(f"cannot destroy snapshot {n}@{sn}: dataset is busy")
+        for n in (children(s, dsn) if '-r' in f else [dsn]):
+            s['ds'][n]['snaps'].pop(sn, None); s['ds'][n].get('guids', {}).pop(sn, None); shutil.rmtree(os.path.join(mpof(s, n),'.zfs','snapshot',sn), ignore_errors=True)
     elif '#' in t:
         dsn, bn = t.split('#'); s['ds'][dsn]['bms'].pop(bn, None); s['ds'][dsn].get('bmguids', {}).pop(bn, None)
     else:
-        for n in children(s, t): s['ds'].pop(n, None); shutil.rmtree(mp(n), ignore_errors=True)
+        if t not in s['ds']: die(f"cannot open '{t}': dataset does not exist")
+        kids = [n for n in children(s, t) if n != t]
+        if kids and '-r' not in f: die(f"cannot destroy '{t}': filesystem has children\nuse '-r' to destroy the following datasets:\n" + '\n'.join(kids))
+        for n in children(s, t):
+            if any(s['ds'][n].get('holds', {}).values()): die(f"cannot destroy '{n}': snapshot is held")
+        for n in sorted(children(s, t), key=lambda x: -x.count('/')):
+            m = mpof(s, n); s['ds'].pop(n, None); shutil.rmtree(m, ignore_errors=True)
     save(s)
 elif cmd == 'bookmark':
     src, bm = a[1], a[2]; dsn, sn = src.split('@'); bn = bm.split('#')[1]
@@ -129,6 +176,8 @@ elif cmd == 'get':
     for p in props:
         if p == 'mounted': v = 'yes' if d['props'].get('canmount')!='off' and os.path.isdir(d['props']['mountpoint']) else 'no'
         elif p == 'receive_resume_token': v = d['token']
+        elif p in ('used', 'referenced', 'logicalused'): v = used_of(s, dsn)
+        elif p in ('available', 'avail'): v = avail_of(s, dsn)
         elif p == 'creation': v = d['snaps'].get(t.split('@')[1], 0)
         else: v = d['props'].get(p, '-')
         print(v)
@@ -139,7 +188,19 @@ elif cmd == 'create':
     while i < len(a):
         if a[i]=='-o': k,v=a[i+1].split('=',1); props[k]=v; i+=2
         else: i+=1
-    ds_new(s, rest[0], props); save(s)
+    name = rest[0]
+    if name in s['ds']:
+        if '-p' in f: sys.exit(0)
+        die(f"cannot create '{name}': dataset already exists")
+    parent = name.rsplit('/', 1)[0] if '/' in name else None
+    if parent and parent.split('/')[0] in (s.get('pools') or {}) and parent not in s['ds']:
+        if '-p' not in f: die(f"cannot create '{name}': parent does not exist")
+        parts = name.split('/')
+        for k in range(1, len(parts) - 1):
+            pn = '/'.join(parts[:k + 1])
+            if pn not in s['ds']: ro_check(s, pn); ds_new(s, pn)
+    ro_check(s, name)
+    ds_new(s, name, props); save(s)
 elif cmd == 'clone':
     props={}; i=1
     while i < len(a):
@@ -148,7 +209,7 @@ elif cmd == 'clone':
     rest=[x for x in a[1:] if not x.startswith('-') and '=' not in x]
     src, new = rest[0], rest[1]; dsn, sn = src.split('@')
     ds_new(s, new, props); 
-    sd = os.path.join(mp(dsn),'.zfs','snapshot',sn)
+    sd = os.path.join(mpof(s, dsn),'.zfs','snapshot',sn)
     if os.path.isdir(sd): shutil.copytree(sd, s['ds'][new]['props']['mountpoint'], dirs_exist_ok=True)
     save(s)
 elif cmd == 'rollback':
@@ -216,11 +277,14 @@ elif cmd == 'receive':
         for sn, c in d['snaps'].items():
             s['ds'][tn]['snaps'][sn] = c
             s['ds'][tn].setdefault('guids', {})[sn] = d.get('guids', {}).get(sn) or new_guid()
+            # receive keeps the old /mnt/<name> convention: the fake copies all source props
+            # (incl. mountpoint) onto the target, so the effective mountpoint could be the source
             sd = os.path.join(mp(n),'.zfs','snapshot',sn)
             if os.path.isdir(sd): shutil.copytree(sd, os.path.join(mp(tn),'.zfs','snapshot',sn), dirs_exist_ok=True)
     save(s)
 elif cmd == 'set':
     assign, target = a[1], a[2]
+    ro_check(s, target.split('@')[0])
     k, v = assign.split('=', 1)
     dsn = target.split('@')[0]
     if '@' in target:
@@ -238,6 +302,32 @@ elif cmd == 'inherit':
     else:
         s['ds'][dsn]['props'].pop(k, None)
     save(s)
+elif cmd in ('hold', 'release'):
+    f, rest = flags(a[1:], [])
+    tag, snaps = rest[0], rest[1:]
+    for spec in snaps:
+        dsn, sn = spec.split('@')
+        for n in (children(s, dsn) if '-r' in f else [dsn]):
+            d = s['ds'].get(n)
+            if not d or sn not in d['snaps']: die(f"cannot {cmd} snapshot '{n}@{sn}': snapshot does not exist")
+            h = d.setdefault('holds', {}).setdefault(sn, [])
+            if cmd == 'hold':
+                if tag in h: die(f"cannot hold snapshot '{n}@{sn}': tag already exists on this dataset")
+                h.append(tag)
+            else:
+                if tag not in h: die(f"cannot release hold from snapshot '{n}@{sn}': no such tag on this dataset")
+                h.remove(tag)
+                if not h: d['holds'].pop(sn)
+    save(s)
+elif cmd == 'holds':
+    f, rest = flags(a[1:], [])
+    for spec in rest:
+        dsn, sn = spec.split('@')
+        d = s['ds'].get(dsn)
+        if not d or sn not in d['snaps']: die(f"cannot open '{spec}': dataset does not exist")
+        if '-H' not in f: print('NAME\tTAG\tTIMESTAMP')
+        for n in (children(s, dsn) if '-r' in f else [dsn]):
+            for tag in s['ds'][n].get('holds', {}).get(sn, []): print(f"{n}@{sn}\t{tag}\t-")
 elif cmd in ('mount','load-key','--version'):
     if cmd == '--version': print('zfs-2.3.4-fake')
     sys.exit(0)

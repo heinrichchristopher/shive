@@ -1,0 +1,358 @@
+#!/bin/bash
+# shive-rdx-keys - key store, passphrase profiles, rotation and the keyslots of a cartridge.
+# The single entry point for every change to RDX secrets (CLI now, WebGUI later). Prints JSON on
+# success; errors go to stderr with exit 1 (2 = a passphrase or confirmation did not match).
+# Passphrases are only ever read from stdin (one line) and never printed back, except a newly
+# generated one, exactly once, by profile-new / rotate-start.
+#
+#   store-create  --pool <pool> | --dir <path> [--flash-ok]
+#   store-move    --pool <pool> | --dir <path> [--flash-ok]
+#   store-status
+#   profile-new   --name <n> [--description <d>] [--location <l>] [--default] [--own]
+#   profile-confirm --token <t>          stdin: the requested words (or the whole passphrase)
+#   pending-cancel  --token <t>
+#   profile-edit  --profile <id> [--name ..] [--description ..] [--location ..] [--default]
+#   profile-delete --profile <id>
+#   profile-verify --profile <id>        stdin: passphrase -> tested against the verifier
+#   rotate-start  --profile <id> [--own] -> new passphrase, confirmed via profile-confirm
+#   rotate-window --profile <id>         stdin: current passphrase -> reopen the window
+#   rotate-cancel --profile <id> | rotate-expire --profile <id>
+#   cart-rotate   --cartridge <id>       move the inserted cartridge to the window's passphrase
+#   cart-reprofile --cartridge <id> --profile <id>   stdin: target profile's passphrase
+#   cart-verify   --cartridge <id>       stdin: passphrase -> tested against the cartridge
+#   cart-keyfile  --cartridge <id>       stdin: cartridge passphrase -> new key file (emergency)
+#   cart-header   --cartridge <id>       renew the header backup
+set -uo pipefail
+source "$(dirname "$0")/lib/common.sh"
+source "$(dirname "$0")/lib/rdx.sh"
+load_cfg
+# shellcheck disable=SC2034  # read by log() in common.sh
+SCHED="rdx-keys"
+# shellcheck disable=SC2034
+LOG_FILE="$LOG_DIR/rdx-keys.log"
+
+CMD="${1:-}"; shift || true
+POOL=""; DIR=""; FLASH_OK=0; NAME=""; DESC=""; LOC=""; HAVE_NAME=0; HAVE_DESC=0; HAVE_LOC=0
+DEFAULT=0; OWN=0; TOKEN=""; PROFILE=""; CART=""
+while [ $# -gt 0 ]; do case "$1" in
+  --pool) POOL="$2"; shift 2;; --dir) DIR="$2"; shift 2;; --flash-ok) FLASH_OK=1; shift;;
+  --name) NAME="$2"; HAVE_NAME=1; shift 2;; --description) DESC="$2"; HAVE_DESC=1; shift 2;;
+  --location) LOC="$2"; HAVE_LOC=1; shift 2;; --default) DEFAULT=1; shift;; --own) OWN=1; shift;;
+  --token) TOKEN="$2"; shift 2;; --profile) PROFILE="$2"; shift 2;; --cartridge) CART="$2"; shift 2;;
+  *) die "unknown option $1";; esac; done
+rdx_load
+exec 8>"$RDX_VAR/keys.lock"
+case "$CMD" in store-status|"") ;; *) flock -n 8 || die "another key store or keyring action is running";; esac
+case "$CMD" in cart-*) rdx_lock_dock;; esac
+
+valid_id() { [[ "$1" =~ ^[0-9a-f]{6}$ ]]; }
+need_profile() { valid_id "$PROFILE" || die "--profile <id> required"; profile_json >/dev/null || die "unknown profile [$PROFILE]"; }
+need_cart() { valid_id "$CART" || die "--cartridge <id> required"; }
+profile_json() { $SHIVE_CLI rdx-model | jq -ec --arg p "$PROFILE" '.profiles.profiles[$p] // empty'; }
+model() { $SHIVE_CLI rdx-model; }
+store_ok() { rdx_store_ok; }
+
+# ---- key store ------------------------------------------------------------------
+# store_target -> T_PATH, T_DS for --pool / --dir (creates the dataset on a ZFS pool)
+store_target() {
+  T_DS=""; T_PATH=""
+  if [ -n "$POOL" ]; then
+    [[ "$POOL" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "invalid pool name"
+    case "$POOL" in user|user0|disks|remotes|addons|rootshare) die "'$POOL' is not a pool";; esac
+    if zfs list -H -o name "$POOL" >/dev/null 2>&1; then
+      T_DS="$POOL/shive-keystore"
+      dataset_exists "$T_DS" || run_cmd zfs create "$T_DS" || die "cannot create $T_DS"
+      T_PATH=$(zfs get -H -o value mountpoint "$T_DS")
+    else
+      [ -d "/mnt/$POOL" ] || die "/mnt/$POOL does not exist"
+      T_PATH="/mnt/$POOL/shive-keystore"
+    fi
+  elif [ -n "$DIR" ]; then
+    [[ "$DIR" =~ ^/(mnt|boot)/[A-Za-z0-9._/-]+$ ]] && [[ "$DIR" != *..* ]] || die "--dir must be an absolute path below /mnt (or /boot)"
+    case "$DIR" in /boot/*) [ $FLASH_OK = 1 ] || die "a key store on the flash drive needs --flash-ok (keyfiles would lie unencrypted on the stick)";; esac
+    T_PATH="${DIR%/}"
+  else
+    die "--pool <pool> or --dir <path> required"
+  fi
+}
+store_init() {   # <path>: layout + permissions; a share config with every export off
+  local p="$1" share cfg
+  mkdir -p "$p/keys" "$p/verifiers" "$p/headers" || die "cannot create $p"
+  chmod 700 "$p" "$p/keys" "$p/verifiers" "$p/headers"; touch "$p/audit.log"; chmod 600 "$p/audit.log"
+  [ "$(id -u)" = 0 ] && chown -R root:root "$p"
+  # Unraid turns every top-level folder of a pool into a share. Ours gets a config with SMB and
+  # NFS off before Unraid can create one with its defaults; the traffic light keeps checking.
+  # Same keys and order as the files Unraid generates (checked against 7.3.2). "only" + the pool
+  # keeps the mover from ever moving the key store to the array.
+  if [[ "$p" =~ ^/mnt/([^/]+)/([^/]+)$ ]]; then
+    local where="${BASH_REMATCH[1]}" use=only pool
+    share="${BASH_REMATCH[2]}"; cfg="/boot/config/shares/$share.cfg"; pool="$where"
+    [[ "$where" =~ ^disk[0-9]+$ ]] && { use=no; pool=""; }
+    mkdir -p /boot/config/shares
+    if [ ! -f "$cfg" ]; then
+      printf '%s\n' '# Generated settings:' 'shareComment="Shive RDX key store - never export"' 'shareInclude=""' \
+        'shareExclude=""' "shareUseCache=\"$use\"" "shareCachePool=\"$pool\"" 'shareCachePool2=""' 'shareCOW="auto"' \
+        'shareAllocator="highwater"' 'shareSplitLevel=""' 'shareFloor="0"' 'shareExport="-"' 'shareCaseSensitive="auto"' \
+        'shareSecurity="private"' 'shareReadList=""' 'shareWriteList=""' 'shareVolsizelimit=""' 'shareExportNFS="-"' \
+        'shareExportNFSFsid="0"' 'shareSecurityNFS="private"' 'shareHostListNFS=""' > "$cfg"
+    elif [ "$share" = shive-keystore ]; then
+      sed -i -e 's/^shareExport=.*/shareExport="-"/' -e 's/^shareExportNFS=.*/shareExportNFS="-"/' "$cfg"
+      grep '^shareExport=' "$cfg" >/dev/null || echo 'shareExport="-"' >> "$cfg"
+      grep '^shareExportNFS=' "$cfg" >/dev/null || echo 'shareExportNFS="-"' >> "$cfg"
+    fi
+  fi
+}
+store_save_cfg() {   # <path> <dataset>
+  local fo=no; [ $FLASH_OK = 1 ] && fo=yes
+  jq -nc --arg k "$1" --arg d "$2" --arg f "$fo" '{KEYSTORE:$k,KEYSTORE_DATASET:$d,KEYSTORE_FLASH_OK:$f}' | $SHIVE_CLI rdx-cfg-set || die "cannot save the key store setting"
+}
+store_sums() { (cd "$1" && find . -type f ! -name '.*.new' -print0 | sort -z | xargs -0 -r sha256sum); }
+
+cmd_store_create() {
+  if [ -n "$RDX_KEYSTORE" ] && [ -d "$RDX_KEYSTORE/keys" ]; then die "a key store already exists at $RDX_KEYSTORE - use store-move"; fi
+  store_target
+  if [ -d "$T_PATH/keys" ] && [ -n "$(ls -A "$T_PATH/keys" 2>/dev/null)" ]; then die "$T_PATH already holds keys - refusing to adopt it"; fi
+  store_init "$T_PATH"; store_save_cfg "$T_PATH" "$T_DS"; rdx_load
+  rdx_audit store-create path="$T_PATH" dataset="${T_DS:--}"
+  log "key store created at $T_PATH${T_DS:+ (dataset $T_DS)}"
+  $SHIVE_CLI rdx-keystore-status
+}
+cmd_store_move() {
+  local old="$RDX_KEYSTORE" oldds="$RDX_KEYSTORE_DATASET" snaps='[]'
+  [ -n "$old" ] && [ -d "$old/keys" ] || die "there is no key store to move"
+  store_target
+  [ "$T_PATH" != "$old" ] || die "that is where the key store already is"
+  if [ -d "$T_PATH" ] && [ -n "$(ls -A "$T_PATH" 2>/dev/null)" ]; then die "$T_PATH is not empty"; fi
+  store_init "$T_PATH"
+  cp -a "$old/." "$T_PATH/" || die "copy to $T_PATH failed - nothing changed"
+  if [ "$(store_sums "$old")" != "$(store_sums "$T_PATH")" ]; then
+    rm -rf "${T_PATH:?}/keys" "${T_PATH:?}/verifiers" "${T_PATH:?}/headers" "${T_PATH:?}/audit.log"
+    die "checksums differ after copying - the key store stays at $old"
+  fi
+  store_save_cfg "$T_PATH" "$T_DS"; rdx_load
+  rdx_audit store-move from="$old" to="$T_PATH"
+  rm -rf "${old:?}/keys" "${old:?}/verifiers" "${old:?}/headers" "${old:?}/audit.log"
+  if [ -n "$oldds" ]; then
+    snaps=$(zfs list -H -t snapshot -o name -d 1 "$oldds" 2>/dev/null | jq -Rsc 'split("\n")|map(select(length>0))')
+    # our own dataset without snapshots can go; with snapshots the keys live on in them - report
+    if [ "$snaps" = '[]' ] && [ "${oldds##*/}" = shive-keystore ]; then run_cmd zfs destroy "$oldds" || true; fi
+  else
+    rmdir "$old" 2>/dev/null || true
+  fi
+  log "key store moved from $old to $T_PATH"
+  jq -nc --arg p "$T_PATH" --arg d "$T_DS" --arg o "$old" --arg od "$oldds" --argjson s "${snaps:-[]}" \
+    '{path:$p,dataset:$d,old_path:$o,old_dataset:$od,old_snapshots:$s}'
+}
+
+# ---- profiles --------------------------------------------------------------------
+# A new or rotated passphrase waits in RAM ($RDX_VAR/pending/<token>, 15 min) until two of its
+# words are typed back - like recovery codes. Only then is anything created.
+pending_new() {   # <kind> <meta-json>  (RDX_PASS set) -> prints the answer JSON
+  local kind="$1" meta="$2" tok dir k i j conf strength gen=0
+  rdx_pending_sweep
+  k=$(wc -w <<<"$RDX_PASS")
+  if [ "$k" -ge 2 ]; then
+    i=$(( $(od -An -N2 -tu2 /dev/urandom) % k + 1 ))
+    j=$i; while [ "$j" = "$i" ]; do j=$(( $(od -An -N2 -tu2 /dev/urandom) % k + 1 )); done
+    [ "$i" -gt "$j" ] && { local t=$i; i=$j; j=$t; }
+    conf="[$i,$j]"
+  else conf='"full"'; fi
+  tok=$(rdx_token); dir="$RDX_VAR/pending/$tok"
+  mkdir -m 700 "$dir" || die "cannot create pending state"
+  printf '%s' "$RDX_PASS" > "$dir/pass"
+  jq -c --arg k "$kind" --argjson c "$conf" '. + {kind:$k, confirm:$c}' <<<"$meta" > "$dir/meta.json"
+  echo $(( $(date +%s) + RDX_PENDING_TTL )) > "$dir/expires"
+  strength=$(printf '%s' "$RDX_PASS" | $SHIVE_CLI rdx-strength)
+  if [ $OWN = 1 ]; then
+    jq -nc --arg t "$tok" --argjson c "$conf" --argjson s "$strength" --argjson w "$k" \
+      '{token:$t, confirm:$c, words:$w, bits:$s.bits, warnings:$s.warnings}'
+  else
+    # the passphrase goes to jq on stdin, never as an argument (that would show up in ps)
+    printf '%s' "$RDX_PASS" | jq -Rsc --arg t "$tok" --argjson c "$conf" --argjson s "$strength" --argjson w "$k" \
+      '{token:$t, passphrase:., confirm:$c, words:$w, bits:$s.bits, warnings:$s.warnings}'
+  fi
+  rdx_forget
+}
+read_new_passphrase() {   # --own: from stdin, strength-checked; otherwise generated
+  local s
+  if [ $OWN = 1 ]; then
+    rdx_read_secret || die "passphrase expected on stdin"
+    s=$(printf '%s' "$RDX_PASS" | $SHIVE_CLI rdx-strength)
+    [ "$(jq -r .ok <<<"$s")" = true ] || { rdx_forget; die "passphrase rejected: $(jq -r '.errors|join("; ")' <<<"$s")"; }
+  else
+    RDX_PASS=$($SHIVE_CLI rdx-passphrase) || die "cannot generate a passphrase"
+  fi
+}
+cmd_profile_new() {
+  store_ok
+  [ $HAVE_NAME = 1 ] || die "--name required"
+  local err
+  err=$(jq -nc --arg n "$NAME" --arg d "$DESC" --arg l "$LOC" '{name:$n,description:$d,location:$l}' | $SHIVE_CLI rdx-profile-check)
+  [ -z "$err" ] || die "$err"
+  model | jq -e --arg n "$NAME" 'def norm: ascii_downcase|gsub("^\\s+|\\s+$";""); ($n|norm) as $x | any(.profiles.profiles[]; (.name|norm)==$x)|not' >/dev/null \
+    || die "a profile named '$NAME' already exists"
+  read_new_passphrase
+  pending_new profile "$(jq -nc --arg n "$NAME" --arg d "$DESC" --arg l "$LOC" --argjson def "$DEFAULT" '{name:$n,description:$d,location:$l,default:($def==1)}')"
+}
+cmd_rotate_start() {
+  store_ok; need_profile
+  read_new_passphrase
+  pending_new rotate "$(jq -nc --arg p "$PROFILE" '{profile:$p}')"
+}
+cmd_profile_confirm() {
+  [[ "$TOKEN" =~ ^[0-9a-f]{24}$ ]] || die "--token required"
+  rdx_pending_sweep
+  local dir="$RDX_VAR/pending/$TOKEN" meta conf want got kind id gen until
+  [ -d "$dir" ] || die "unknown or expired token - start again"
+  meta=$(cat "$dir/meta.json"); conf=$(jq -c .confirm <<<"$meta"); kind=$(jq -r .kind <<<"$meta")
+  RDX_PASS=$(cat "$dir/pass")
+  IFS= read -r got || true
+  if [ "$conf" = '"full"' ]; then want="$RDX_PASS"
+  else want=$(read -ra w <<<"$RDX_PASS"; echo "${w[$(jq '.[0]' <<<"$conf")-1]} ${w[$(jq '.[1]' <<<"$conf")-1]}"); fi
+  if [ "$got" != "$want" ]; then rdx_forget; echo "the words do not match - look again and retry" >&2; exit 2; fi
+  store_ok
+  if [ "$kind" = profile ]; then
+    id=$($SHIVE_CLI rdx-new-id) || die "cannot allocate an id"
+    rdx_verifier_create "$id" || { rdx_forget; die "cannot create the verifier container"; }
+    rdx_forget
+    jq -c --arg id "$id" '{id:$id,name,description,location,default}' <<<"$meta" | $SHIVE_CLI rdx-profile-add \
+      || { rm -f "$RDX_KEYSTORE/verifiers/$id.luks"; die "cannot save the profile"; }
+    rm -rf "$dir"
+    rdx_audit profile-create profile="$id"
+    log "profile [$id] created"
+    jq -nc --arg id "$id" '{id:$id}'
+  else
+    PROFILE=$(jq -r .profile <<<"$meta"); need_profile
+    rdx_verifier_create "$PROFILE" || { rdx_forget; die "cannot create the verifier container"; }
+    gen=$($SHIVE_CLI rdx-profile-rotated "$PROFILE") || { rdx_forget; die "cannot record the rotation"; }
+    until=$(rdx_rotation_put "$PROFILE"); rdx_forget
+    rm -rf "$dir"
+    rdx_audit rotate-start profile="$PROFILE" generation="$gen"
+    log "profile [$PROFILE] rotated to generation $gen; window open until $(date -d "@$until" '+%F %T')"
+    model | jq -c --arg p "$PROFILE" --argjson g "$gen" --argjson u "$until" \
+      '{profile:$p, generation:$g, window_until:$u,
+        pending:[.cartridges.cartridges[]|select(.state=="active" and .profile==$p and .profile_generation<$g)|.label]}'
+  fi
+}
+cmd_pending_cancel() { [[ "$TOKEN" =~ ^[0-9a-f]{24}$ ]] && rm -rf "${RDX_VAR:?}/pending/$TOKEN"; echo '{}'; }
+cmd_profile_edit() {
+  need_profile
+  local j; j=$(jq -nc --arg id "$PROFILE" '{id:$id}')
+  [ $HAVE_NAME = 1 ] && j=$(jq -c --arg v "$NAME" '.name=$v' <<<"$j")
+  [ $HAVE_DESC = 1 ] && j=$(jq -c --arg v "$DESC" '.description=$v' <<<"$j")
+  [ $HAVE_LOC = 1 ] && j=$(jq -c --arg v "$LOC" '.location=$v' <<<"$j")
+  [ $DEFAULT = 1 ] && j=$(jq -c '.default=true' <<<"$j")
+  $SHIVE_CLI rdx-profile-edit <<<"$j" || die "profile not changed"
+  rdx_audit profile-edit profile="$PROFILE"
+  profile_json
+}
+cmd_profile_delete() {
+  need_profile
+  $SHIVE_CLI rdx-profile-delete "$PROFILE" || exit 1
+  rm -f "$RDX_KEYSTORE/verifiers/$PROFILE.luks"; rdx_rotation_drop "$PROFILE"
+  rdx_audit profile-delete profile="$PROFILE"
+  echo '{}'
+}
+cmd_profile_verify() {
+  need_profile
+  rdx_read_secret || die "passphrase expected on stdin"
+  if rdx_pass_test "$RDX_KEYSTORE/verifiers/$PROFILE.luks"; then
+    rdx_forget; $SHIVE_CLI rdx-profile-verified "$PROFILE"; rdx_audit verify profile="$PROFILE" result=ok
+    echo '{"ok":true}'
+  else
+    rdx_forget; rdx_audit verify profile="$PROFILE" result=mismatch
+    echo '{"ok":false}'; exit 2
+  fi
+}
+cmd_rotate_window() {
+  store_ok; need_profile
+  rdx_read_secret || die "passphrase expected on stdin"
+  rdx_pass_test "$RDX_KEYSTORE/verifiers/$PROFILE.luks" || { rdx_forget; echo "that is not the current passphrase of this profile" >&2; exit 2; }
+  local until; until=$(rdx_rotation_put "$PROFILE"); rdx_forget
+  rdx_audit rotate-window profile="$PROFILE"
+  jq -nc --arg p "$PROFILE" --argjson u "$until" '{profile:$p, window_until:$u}'
+}
+cmd_rotate_cancel() { need_profile; rdx_rotation_drop "$PROFILE"; rdx_audit rotate-cancel profile="$PROFILE"; echo '{}'; }
+cmd_rotate_expire() {
+  valid_id "$PROFILE" || die "--profile <id> required"
+  rdx_rotation_get "$PROFILE" && { rdx_forget; echo '{"open":true}'; return; }   # still open (reopened later)
+  rdx_forget; echo '{"open":false}'
+}
+
+# ---- keyslots of the inserted cartridge --------------------------------------------
+cart_patch() { $SHIVE_CLI rdx-cart-update <<<"$1" || die "cannot update the cartridge record"; }
+header_json() { jq -nc --argjson t "$(date +%s)" --argjson e "${1:-0}" '{time:$t, epoch:$e}'; }
+cmd_cart_rotate() {
+  store_ok; need_cart; rdx_inserted "$CART"
+  PROFILE=$(jq -r .profile <<<"$RDX_CART")
+  local gen cgen new rc note=""
+  gen=$(profile_json | jq -r .generation); cgen=$(jq -r .profile_generation <<<"$RDX_CART")
+  [ "$cgen" -lt "$gen" ] || die "$(jq -r .label <<<"$RDX_CART") already uses the current passphrase of its profile"
+  rdx_rotation_get "$PROFILE" || die "no rotation window is open for this profile - reopen it with the current passphrase"
+  new=$(rdx_cart_rotate "$CART" "$RDX_DEV" "$RDX_KEY" "$RDX_CART" "$gen"); rc=$?; rdx_forget
+  [ -n "$new" ] || die "could not add the new passphrase - the cartridge is unchanged"
+  [ $rc = 2 ] && { note="old passphrase slot $(jq -r .passphrase_slot <<<"$RDX_CART") could not be removed"; log "WARN: $note"; }
+  jq -nc --arg id "$CART" --argjson s "$new" --argjson g "$gen" --arg n "$note" '{cartridge:$id, slot:$s, generation:$g, note:$n}'
+}
+cmd_cart_reprofile() {
+  store_ok; need_cart; need_profile; rdx_inserted "$CART"
+  local gen old new rc epoch
+  [ "$(jq -r .profile <<<"$RDX_CART")" != "$PROFILE" ] || die "the cartridge already belongs to this profile"
+  rdx_read_secret || die "passphrase of the target profile expected on stdin"
+  rdx_pass_test "$RDX_KEYSTORE/verifiers/$PROFILE.luks" || { rdx_forget; echo "that is not the passphrase of the target profile" >&2; exit 2; }
+  gen=$(profile_json | jq -r .generation); old=$(jq -r .passphrase_slot <<<"$RDX_CART")
+  new=$(rdx_set_passphrase "$RDX_DEV" "$RDX_KEY" "$old"); rc=$?; rdx_forget
+  [ -n "$new" ] || die "could not add the passphrase - the cartridge is unchanged"
+  epoch=$(rdx_header_backup "$RDX_DEV" "$CART") || epoch=0
+  cart_patch "$(jq -nc --arg id "$CART" --arg p "$PROFILE" --argjson s "$new" --argjson g "$gen" --argjson h "$(header_json "$epoch")" \
+                '{id:$id, profile:$p, passphrase_slot:$s, profile_generation:$g, header:$h}')"
+  rdx_audit cart-reprofile cartridge="$CART" profile="$PROFILE" slot="$new"
+  [ $rc = 2 ] && log "WARN: old passphrase slot $old could not be removed"
+  jq -nc --arg id "$CART" --arg p "$PROFILE" --argjson s "$new" '{cartridge:$id, profile:$p, slot:$s}'
+}
+cmd_cart_verify() {
+  need_cart; rdx_inserted "$CART"
+  rdx_read_secret || die "passphrase expected on stdin"
+  if rdx_pass_test "$RDX_DEV" "$(jq -r .passphrase_slot <<<"$RDX_CART")"; then
+    rdx_forget
+    cart_patch "$(jq -nc --arg id "$CART" --argjson t "$(date +%s)" '{id:$id, verified:$t}')"
+    PROFILE=$(jq -r .profile <<<"$RDX_CART")
+    # a cartridge on the profile's current generation proves the profile's passphrase, too
+    [ "$(jq -r .profile_generation <<<"$RDX_CART")" = "$(profile_json | jq -r .generation)" ] && $SHIVE_CLI rdx-profile-verified "$PROFILE"
+    rdx_audit cart-verify cartridge="$CART" result=ok
+    echo '{"ok":true}'
+  else
+    rdx_forget; rdx_audit cart-verify cartridge="$CART" result=mismatch
+    echo '{"ok":false}'; exit 2
+  fi
+}
+cmd_cart_keyfile() {
+  store_ok; need_cart; rdx_inserted "$CART"
+  rdx_read_secret || die "the cartridge's passphrase expected on stdin"
+  rdx_pass_test "$RDX_DEV" "$(jq -r .passphrase_slot <<<"$RDX_CART")" || { rdx_forget; echo "that passphrase does not open this cartridge" >&2; exit 2; }
+  local new epoch
+  new=$(rdx_new_keyfile "$RDX_DEV" "$(jq -r .keyfile_slot <<<"$RDX_CART")" "$RDX_KEY"); rdx_forget
+  [ -n "$new" ] || die "could not add a new key file - the cartridge is unchanged"
+  epoch=$(rdx_header_backup "$RDX_DEV" "$CART") || epoch=0
+  cart_patch "$(jq -nc --arg id "$CART" --argjson s "$new" --argjson h "$(header_json "$epoch")" '{id:$id, keyfile_slot:$s, header:$h}')"
+  rdx_audit cart-keyfile cartridge="$CART" slot="$new"
+  jq -nc --arg id "$CART" --argjson s "$new" '{cartridge:$id, keyfile_slot:$s}'
+}
+cmd_cart_header() {
+  store_ok; need_cart; rdx_inserted "$CART"
+  local epoch; epoch=$(rdx_header_backup "$RDX_DEV" "$CART") || die "header backup failed"
+  cart_patch "$(jq -nc --arg id "$CART" --argjson h "$(header_json "$epoch")" '{id:$id, header:$h}')"
+  rdx_audit cart-header cartridge="$CART"
+  jq -nc --arg id "$CART" --argjson e "$epoch" '{cartridge:$id, epoch:$e}'
+}
+
+case "$CMD" in
+  store-create) cmd_store_create;; store-move) cmd_store_move;; store-status) $SHIVE_CLI rdx-keystore-status;;
+  profile-new) cmd_profile_new;; profile-confirm) cmd_profile_confirm;; pending-cancel) cmd_pending_cancel;;
+  profile-edit) cmd_profile_edit;; profile-delete) cmd_profile_delete;; profile-verify) cmd_profile_verify;;
+  rotate-start) cmd_rotate_start;; rotate-window) cmd_rotate_window;; rotate-cancel) cmd_rotate_cancel;;
+  rotate-expire) cmd_rotate_expire;;
+  cart-rotate) cmd_cart_rotate;; cart-reprofile) cmd_cart_reprofile;; cart-verify) cmd_cart_verify;;
+  cart-keyfile) cmd_cart_keyfile;; cart-header) cmd_cart_header;;
+  *) die "usage: shive-rdx-keys <command> - see the header of this script";;
+esac

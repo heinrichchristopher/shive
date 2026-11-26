@@ -113,6 +113,10 @@ sec "static rules"
 # the pipeline then reports failure although grep matched (the 2026-09-24 intermittent failure).
 check "no grep -q inside a pipeline in any script"           "! grep -rn '|[[:space:]]*(\\?grep -[a-zA-Z]*q' $S $S/lib | grep -v '^[^:]*:[0-9]*:[[:space:]]*#'"
 
+# Unraid's upgradepkg skips a package that `sort -V` ranks older, and it ranks 2026.11.26a BELOW
+# 2026.11.26 - without --reinstall a same-day re-release would leave the old code running.
+check "plg installs the package with --reinstall"              "grep -q 'Run=\"upgradepkg --install-new --reinstall\"' $REPO/shive.plg"
+
 sec "the snapshot tag prefix is derived in PHP only"
 check "run, send and prune all read .tag_prefix"           "[ \"\$(grep -c 'tag_prefix' $S/shive-run $S/shive-send $S/shive-prune | grep -c ':[1-9]')\" = 3 ]"
 check "no script rebuilds the prefix from a literal"       "! grep -qE 'PREFIX=\"shive-' $S/shive-run $S/shive-send $S/shive-prune"
@@ -617,6 +621,10 @@ A POST "op=schedule_save&schedule=$RENAMED" > /tmp/rename.json 2>&1
 check "rename via a normal save keeps the id"             "jq -e '.ok and .schedule.id==\"$ID\" and (.schedule.name|test(\"Umbenannt\"))' /tmp/rename.json"
 check "delete by id removes file and status"              "A POST 'op=schedule_delete&id=$ID2' | jq -e .ok && [ ! -f /boot/config/plugins/shive/schedules/$ID2.json ]"
 check "dashboard tile renders"                            "php -r '\$mytiles=[]; ob_start(); include \"$SRC/ShiveDashboard.page\"; \$o=ob_get_clean(); exit(isset(\$mytiles[\"shive\"][\"column2\"]) && str_contains(\$o,\"shive-tile.js\") ? 0 : 1);'"
+
+# ---------------------------------------------------------------- RDX module
+# shellcheck source=test/rdx.sh
+source "$HERE/rdx.sh"
 
 echo; echo "================  $PASS passed, $FAIL failed  ================"
 [ $FAIL = 0 ]

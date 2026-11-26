@@ -15,8 +15,8 @@ Lint (what CI's `lint` job runs):
 ```bash
 find src \( -name '*.php' -o -name '*.page' \) -print0 | xargs -0 -n1 php -l
 P=src/usr/local/emhttp/plugins/shive
-for f in $P/scripts/shive-* $P/scripts/lib/*.sh $P/event/*; do bash -n "$f"; done
-shellcheck -S error -x $P/scripts/shive-* $P/scripts/lib/*.sh $P/event/*
+for f in $P/scripts/shive-* $P/scripts/lib/*.sh $P/event/* tools/*.sh; do bash -n "$f"; done
+shellcheck -S error -x $P/scripts/shive-* $P/scripts/lib/*.sh $P/event/* tools/*.sh
 for f in $P/js/*.js; do node -e "new Function(require('fs').readFileSync('$f','utf8'))"; done
 xmllint --noout shive.plg
 ```
@@ -40,9 +40,11 @@ PATH=$PWD/test:$PATH bash test/run.sh'
 There is no per-test selection: `run.sh` is one linear script whose sections (`sec "..."`) build
 on shared simulator state; each check prints PASS/FAIL and the exit code is non-zero on any FAIL.
 To iterate on one area, temporarily trim the script in the container copy. Known noise: under
-Podman on macOS "dataset restore rsync rc=0, .zfs preserved" fails (`rsync -X` can't set selinux
+Podman (macOS and Linux) "dataset restore rsync rc=0, .zfs preserved" fails (`rsync -X` can't set selinux
 xattrs); wall-clock-dependent checks can flake under load - re-run before assuming a regression.
-New features and bug fixes get a permanent check in `run.sh`. `test/apitest.php GET|POST
+New features and bug fixes get a permanent check in `run.sh`. RDX checks live in `test/rdx.sh`
+(sourced at the end of `run.sh`) and run against the RDX simulator `test/fakerdx` (dock, cartridges,
+cryptsetup, sgdisk, ... - see `test/README.md`). `test/apitest.php GET|POST
 'op=...&k=v' [nocsrf]` drives `include/api.php` directly.
 
 Build: `./build.sh [YYYY.MM.DD[a|b|c…]]` (same-day re-releases get a letter suffix) needs GNU tools (`md5sum`, GNU sed, xmllint, python3), so on

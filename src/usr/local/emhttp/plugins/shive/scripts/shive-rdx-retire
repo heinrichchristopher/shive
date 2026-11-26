@@ -1,0 +1,42 @@
+#!/bin/bash
+# shive-rdx-retire - take a cartridge out of service (the only way a registered cartridge can
+# ever be set up again).
+#   shive-rdx-retire --cartridge <id> --confirm <label> [--wipe]
+# The record stays (history), the label becomes free, the cartridge leaves every set (its
+# directories become unassigned and go to the remaining cartridges on their next run), and its
+# key file and header backup are deleted - from then on only the passphrase opens it.
+# --wipe also erases it; that needs the cartridge in the dock. Refused while a share would be left
+# without any cartridge.
+set -uo pipefail
+source "$(dirname "$0")/lib/common.sh"
+source "$(dirname "$0")/lib/rdx.sh"
+load_cfg
+# shellcheck disable=SC2034  # read by log() in common.sh
+SCHED="rdx-retire"
+# shellcheck disable=SC2034
+LOG_FILE="$LOG_DIR/rdx-init.log"
+CART=""; CONFIRM=""; WIPE=0
+while [ $# -gt 0 ]; do case "$1" in
+  --cartridge) CART="$2"; shift 2;; --confirm) CONFIRM="$2"; shift 2;; --wipe) WIPE=1; shift;;
+  *) die "unknown option $1";; esac; done
+rdx_load
+[[ "$CART" =~ ^[0-9a-f]{6}$ ]] || die "--cartridge <id> required"
+J=$($SHIVE_CLI rdx-cart-get "$CART") || die "unknown cartridge [$CART]"
+[ "$(jq -r .state <<<"$J")" = active ] || die "cartridge [$CART] is already retired"
+LABEL=$(jq -r .label <<<"$J"); UUID=$(jq -r .luks_uuid <<<"$J")
+[ "$CONFIRM" = "$LABEL" ] || die "--confirm must repeat the label ($LABEL)"
+rdx_lock_dock
+$SHIVE_CLI rdx-cart-retire "$CART" --dry-run || exit 1
+if [ $WIPE = 1 ]; then
+  rdx_inserted "$CART"
+  [ ! -e "/dev/mapper/rdx-$CART" ] || die "the cartridge is open (/dev/mapper/rdx-$CART) - a backup may be running"
+  dev=$(rdx_dock_dev)
+  for p in "$dev"-part*; do [ -e "$p" ] && { wipefs -af "$p" >/dev/null || die "wipe failed - the cartridge was not retired"; }; done
+  wipefs -a "$dev" >/dev/null && sgdisk -Z "$dev" >/dev/null || die "wipe failed - the cartridge was not retired"
+  partprobe "$dev" 2>/dev/null; udevadm settle 2>/dev/null   # partition links vanish asynchronously
+fi
+$SHIVE_CLI rdx-cart-retire "$CART" || die "could not retire the cartridge"
+rm -f "$RDX_KEYSTORE/keys/$UUID.key" "$RDX_KEYSTORE/headers/$CART.img"
+rdx_audit cart-retire cartridge="$CART" label="$LABEL" wiped="$WIPE"
+log "cartridge $LABEL [$CART] retired (wiped: $WIPE)"
+jq -nc --arg id "$CART" --arg l "$LABEL" --argjson w "$WIPE" '{cartridge:$id, label:$l, wiped:($w==1)}'

@@ -1,0 +1,241 @@
+#!/bin/bash
+# shive-rdx-init - one-time dock registration and the setup of a new RDX cartridge.
+# Works only on the registered dock (/dev/disk/by-id/<DOCK_BYID>); no other device is ever shown
+# or touched. JSON on stdout, errors on stderr (exit 1; 2 = passphrase did not match).
+#
+#   dock-list                         USB disks that could be the dock
+#   dock-register --byid <usb-...-0:0>
+#   inspect                           what is in the dock right now
+#   cartridge --label <l> --confirm <l> --profile <id> [--share <key>]...
+#             [--new-share <key> (--dataset <pool/ds> | --path </mnt/...>)]...
+#                                     stdin: the profile's passphrase (tested against its verifier)
+#
+# "cartridge" is the only destructive command and needs exactly one confirmation: --confirm must
+# repeat the label. A registered cartridge is never overwritten (shive-rdx-retire first). Each
+# step runs in a state machine; on any failure everything done so far is rolled back (pool,
+# mapping, key file, header backup, partition table) and nothing is registered.
+set -uo pipefail
+source "$(dirname "$0")/lib/common.sh"
+source "$(dirname "$0")/lib/rdx.sh"
+load_cfg
+# shellcheck disable=SC2034  # read by log() in common.sh
+SCHED="rdx-init"
+# shellcheck disable=SC2034
+LOG_FILE="$LOG_DIR/rdx-init.log"
+
+CMD="${1:-}"; shift || true
+BYID=""; LABEL=""; CONFIRM=""; PROFILE=""; SHARES=(); NEWSHARES='{}'; NS_KEY=""
+while [ $# -gt 0 ]; do case "$1" in
+  --byid) BYID="$2"; shift 2;; --label) LABEL="$2"; shift 2;; --confirm) CONFIRM="$2"; shift 2;;
+  --profile) PROFILE="$2"; shift 2;; --share) SHARES+=("$2"); shift 2;;
+  --new-share) NS_KEY="$2"; shift 2;;
+  --dataset) [ -n "$NS_KEY" ] || die "--dataset belongs to a --new-share"
+             NEWSHARES=$(jq -c --arg k "$NS_KEY" --arg d "$2" '.[$k]={source:{type:"zfs",dataset:$d}}' <<<"$NEWSHARES"); NS_KEY=""; shift 2;;
+  --path) [ -n "$NS_KEY" ] || die "--path belongs to a --new-share"
+          NEWSHARES=$(jq -c --arg k "$NS_KEY" --arg p "$2" '.[$k]={source:{type:"path",path:$p}}' <<<"$NEWSHARES"); NS_KEY=""; shift 2;;
+  *) die "unknown option $1";; esac; done
+[ -z "$NS_KEY" ] || die "--new-share $NS_KEY needs --dataset or --path"
+rdx_load
+
+# ---- dock ----------------------------------------------------------------------
+cmd_dock_list() {
+  local l n out='[]' serial model vendor size used boot
+  boot=$(findmnt -no SOURCE /boot 2>/dev/null | sed 's/[0-9]*$//')
+  for l in /dev/disk/by-id/usb-*; do
+    [ -e "$l" ] || continue
+    n=$(basename "$l"); case "$n" in *-part*) continue;; esac
+    serial=$(udevadm info --query=property --name="$l" 2>/dev/null | sed -n 's/^ID_SERIAL=//p')
+    model=$(udevadm info --query=property --name="$l" 2>/dev/null | sed -n 's/^ID_MODEL=//p')
+    vendor=$(udevadm info --query=property --name="$l" 2>/dev/null | sed -n 's/^ID_VENDOR=//p')
+    size=$(lsblk -bdno SIZE "$l" 2>/dev/null | head -1)
+    used=false; [ -n "$boot" ] && [ "$(readlink -f "$l")" = "$(readlink -f "$boot")" ] && used=true
+    out=$(jq -c --arg b "$n" --arg s "$serial" --arg m "$model" --arg v "$vendor" --arg z "${size:-0}" --argjson u "$used" \
+      '. + [{byid:$b, serial:$s, model:$m, vendor:$v, size:($z|tonumber? // 0), boot_device:$u}]' <<<"$out")
+  done
+  jq -c --arg r "$RDX_DOCK_BYID" '{registered:$r, devices:.}' <<<"$out"
+}
+cmd_dock_register() {
+  [[ "$BYID" =~ ^usb-[A-Za-z0-9._:-]+$ ]] && [[ "$BYID" != *-part* ]] || die "--byid must be a whole USB disk from dock-list (usb-...-0:0)"
+  local l="/dev/disk/by-id/$BYID" serial boot
+  [ -e "$l" ] || die "$l does not exist"
+  boot=$(findmnt -no SOURCE /boot 2>/dev/null | sed 's/[0-9]*$//')
+  [ -n "$boot" ] && [ "$(readlink -f "$l")" = "$(readlink -f "$boot")" ] && die "that is the Unraid boot device"
+  serial=$(udevadm info --query=property --name="$l" 2>/dev/null | sed -n 's/^ID_SERIAL=//p')
+  [ -n "$serial" ] || die "no udev serial for $l"
+  jq -nc --arg b "$BYID" --arg s "$serial" '{DOCK_BYID:$b, DOCK_SERIAL:$s}' | $SHIVE_CLI rdx-cfg-set || die "cannot save the dock"
+  $SHIVE_CLI rdx-udev-write || log "could not update the udev trigger rule"
+  rdx_audit dock-register byid="$BYID"
+  log "RDX dock registered: $BYID"
+  jq -nc --arg b "$BYID" --arg s "$serial" '{byid:$b, serial:$s}'
+}
+
+# ---- cartridge setup --------------------------------------------------------------
+STATE="$RDX_VAR/init.json"
+PHASE=""; DONE=0; CID=""; DEV=""; MAP=""; POOL=""; KEY=""; KEYTMP=""; UUID=""; INFO_MNT=""; POOL_CREATED=0; MAPPED=0; TOUCHED=0
+init_phase() { PHASE="$1"; jq -nc --arg p "$1" --arg id "$CID" --arg l "$LABEL" --argjson pid "$$" '{phase:$p, cartridge:$id, label:$l, pid:$pid}' > "$STATE"; log "phase: $1"; }
+rollback() {
+  local rc=$?
+  [ $DONE = 1 ] && return
+  rdx_forget
+  [ -z "$PHASE" ] && exit "$rc"
+  log "setup of ${LABEL:-?} [${CID:-?}] failed in phase $PHASE - rolling back"
+  [ -n "$INFO_MNT" ] && { umount "$INFO_MNT" 2>/dev/null; rmdir "$INFO_MNT" 2>/dev/null; }
+  [ $POOL_CREATED = 1 ] && { zpool destroy -f "$POOL" 2>/dev/null || zpool export -f "$POOL" 2>/dev/null; }
+  [ $MAPPED = 1 ] && cryptsetup close "$MAP" 2>/dev/null
+  if [ $TOUCHED = 1 ] && [ -n "$DEV" ]; then
+    local p; for p in "$DEV"-part*; do [ -e "$p" ] && wipefs -af "$p" >/dev/null 2>&1; done
+    wipefs -a "$DEV" >/dev/null 2>&1; sgdisk -Z "$DEV" >/dev/null 2>&1; partprobe "$DEV" 2>/dev/null; udevadm settle 2>/dev/null
+  fi
+  [ -n "$KEYTMP" ] && rm -f "$KEYTMP"
+  [ -n "$KEY" ] && rm -f "$KEY"
+  [ -n "$CID" ] && rm -f "$RDX_KEYSTORE/headers/$CID.img"
+  jq -nc --arg p "$PHASE" --arg id "$CID" --arg l "$LABEL" '{phase:"FAILED", failed_in:$p, cartridge:$id, label:$l}' > "$STATE"
+  rdx_audit cart-init-failed cartridge="${CID:--}" phase="$PHASE"
+  exit "$rc"
+}
+recovery_txt() {   # <shares...>
+  local prof loc pname
+  prof=$($SHIVE_CLI rdx-model | jq -c --arg p "$PROFILE" '.profiles.profiles[$p]')
+  pname=$(jq -r .name <<<"$prof"); loc=$(jq -r .location <<<"$prof")
+  cat <<TXT
+Shive RDX cartridge - emergency restore
+=======================================
+
+Label:          $LABEL
+Cartridge ID:   $CID
+LUKS UUID:      $UUID
+ZFS pool:       $POOL
+Set up:         $(date '+%Y-%m-%d %H:%M') with Shive $(rdx_shive_version) on $(hostname)
+
+Passphrase profile:  $pname
+The passphrase is kept at:  ${loc:-(not recorded)}
+Nothing secret is stored on this cartridge outside the encrypted partition.
+
+Restore without Unraid (any Linux live system with ZFS, e.g. Ubuntu):
+  1. Boot the live system, connect the RDX dock, insert this cartridge.
+  2. If needed:  sudo apt install zfsutils-linux cryptsetup
+  3. Find the cartridge:  lsblk -o NAME,SIZE,LABEL,PARTLABEL
+     The encrypted partition has PARTLABEL "shive-rdx" and the label "$LABEL".
+  4. Unlock it - type the passphrase, words separated by single spaces:
+       sudo cryptsetup open /dev/sdX2 rdx
+  5. Import the pool read-only:
+       sudo zpool import -d /dev/mapper -o readonly=on -R /mnt/rdx $POOL
+  6. The shares are plain folders below /mnt/rdx/. The previous backup state
+     is in /mnt/rdx/<share>/.zfs/snapshot/
+  7. When done:  sudo zpool export $POOL && sudo cryptsetup close rdx
+
+Shares at setup time (see cartridge.json): ${*:-(none yet)}
+TXT
+}
+cmd_cartridge() {
+  local insp content cap epoch slot keys k before alt_busy prof shares_json
+  # -------- precheck: nothing is touched before all of this passed
+  rdx_valid_label() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,46}$ ]]; }
+  rdx_valid_label "$LABEL" || die "--label: 1-47 characters, letters, digits and ._-"
+  [ "$CONFIRM" = "$LABEL" ] || die "--confirm must repeat the label exactly - this erases the cartridge"
+  [[ "$PROFILE" =~ ^[0-9a-f]{6}$ ]] || die "--profile <id> required"
+  [ -n "$RDX_DOCK_BYID" ] || die "no RDX dock registered (dock-register)"
+  rdx_lock_dock
+  rdx_store_ok
+  prof=$($SHIVE_CLI rdx-model | jq -ec --arg p "$PROFILE" '.profiles.profiles[$p] // empty') || die "unknown profile [$PROFILE]"
+  rdx_read_secret || die "the profile's passphrase is expected on stdin"
+  rdx_pass_test "$RDX_KEYSTORE/verifiers/$PROFILE.luks" || { rdx_forget; echo "that is not the passphrase of profile '$(jq -r .name <<<"$prof")'" >&2; exit 2; }
+  insp=$(rdx_inspect); content=$(jq -r '.content // ""' <<<"$insp")
+  [ "$(jq -r .present <<<"$insp")" = true ] || { rdx_forget; die "$(jq -r .reason <<<"$insp")"; }
+  # an active cartridge is never overwritten here; a retired one may be set up again
+  if [ "$content" = registered ] && [ "$(jq -r .state <<<"$insp")" != retired ]; then
+    rdx_forget; die "this is the registered cartridge $(jq -r .label <<<"$insp") [$(jq -r .cartridge <<<"$insp")] - it can only be reused after shive-rdx-retire"
+  fi
+  cap=$(jq -r .capacity <<<"$insp")
+  [ "$cap" -ge $((512 * 1048576)) ] || { rdx_forget; die "the cartridge is too small"; }
+  # nothing may be mounted below the altroot (another cartridge pool, or leftovers)
+  alt_busy=$(zpool list -H -o name,altroot 2>/dev/null | awk -v a="$RDX_ALTROOT" '$2==a {print $1}')
+  [ -z "$alt_busy" ] || { rdx_forget; die "pool $alt_busy is imported at $RDX_ALTROOT - export it first"; }
+  if [ -d "$RDX_ALTROOT" ] && [ -n "$(ls -A "$RDX_ALTROOT" 2>/dev/null)" ]; then rdx_forget; die "$RDX_ALTROOT is not empty"; fi
+  CID=$($SHIVE_CLI rdx-new-id) || { rdx_forget; die "cannot allocate an id"; }
+  shares_json=$(printf '%s\n' "${SHARES[@]}" | jq -Rsc 'split("\n")|map(select(length>0))')
+  REG=$(jq -nc --arg id "$CID" --arg l "$LABEL" --arg p "$PROFILE" --argjson c "$cap" --argjson s "$shares_json" --argjson n "$NEWSHARES" \
+        '{cartridge:{id:$id, label:$l, luks_uuid:"", profile:$p, capacity:$c, passphrase_slot:1, keyfile_slot:0}, shares:$s, new_shares:$n}')
+  $SHIVE_CLI rdx-cart-register --dry-run <<<"$REG" || { rdx_forget; die "the setup would leave the configuration invalid - nothing was changed"; }
+  DEV=$(rdx_dock_dev); MAP="rdx-$CID"; POOL="rdx-$CID"
+  [ ! -e "/dev/mapper/$MAP" ] || { rdx_forget; die "/dev/mapper/$MAP already exists"; }
+
+  # -------- destructive part, rolled back on any failure
+  trap rollback EXIT
+  rdx_audit cart-init-start cartridge="$CID" label="$LABEL" content="$content"
+  init_phase WIPE; TOUCHED=1
+  # -f: an exFAT boot sector looks like a nested DOS partition table to wipefs, which then refuses
+  # (seen on Unraid 7.4.1 with Shive's own RDX-INFO partition and vendor-formatted cartridges)
+  for k in "$DEV"-part*; do [ -e "$k" ] && { wipefs -af "$k" >/dev/null || exit 1; }; done
+  wipefs -a "$DEV" >/dev/null || exit 1
+  init_phase PARTITION
+  sgdisk -Z -n1:0:+128M -t1:0700 -c1:RDX-INFO -n2:0:0 -t2:8309 -c2:shive-rdx "$DEV" >/dev/null || exit 1
+  partprobe "$DEV" 2>/dev/null; udevadm settle 2>/dev/null
+  rdx_wait_part "$DEV-part1" && rdx_wait_part "$DEV-part2" || { log "partitions did not appear"; exit 1; }
+  init_phase INFO_FS
+  mkfs.exfat -L RDX-INFO "$DEV-part1" >/dev/null || exit 1
+  init_phase KEYFILE
+  KEYTMP="$RDX_KEYSTORE/keys/.new-$CID.key"
+  head -c 4096 /dev/urandom > "$KEYTMP" && chmod 600 "$KEYTMP" || exit 1
+  init_phase LUKS
+  cryptsetup luksFormat --type luks2 --batch-mode "${RDX_KDF[@]}" --label "$LABEL" --key-file "$KEYTMP" "$DEV-part2" >/dev/null || exit 1
+  UUID=$(cryptsetup luksUUID "$DEV-part2") || exit 1
+  KEY="$RDX_KEYSTORE/keys/$UUID.key"; mv -f "$KEYTMP" "$KEY" || exit 1; KEYTMP=""
+  init_phase PASSPHRASE
+  before=$(rdx_slots "$DEV-part2" | tr '\n' ' ')
+  printf '%s' "$RDX_PASS" | cryptsetup luksAddKey "${RDX_KDF[@]}" --key-file "$KEY" "$DEV-part2" - >/dev/null || exit 1
+  slot=$(rdx_new_slot_after "$DEV-part2" "$before") || exit 1
+  rdx_pass_test "$DEV-part2" "$slot" || { log "the passphrase does not open its own slot"; exit 1; }
+  rdx_forget
+  init_phase HEADER
+  epoch=$(rdx_header_backup "$DEV-part2" "$CID") || exit 1
+  init_phase OPEN
+  cryptsetup open --key-file "$KEY" "$DEV-part2" "$MAP" || exit 1
+  MAPPED=1
+  init_phase POOL
+  rdx_ensure_compat || exit 1
+  zpool create -o ashift=12 -o compatibility=openzfs-2.1-linux -o cachefile=none \
+    -O canmount=off -O mountpoint=/ -O compression=zstd -O atime=off -O xattr=sa \
+    -O acltype=posix -O dnodesize=auto -O recordsize=1M \
+    -R "$RDX_ALTROOT" "$POOL" "/dev/mapper/$MAP" || exit 1
+  POOL_CREATED=1
+  init_phase DATASETS
+  keys=$(jq -r --argjson s "$shares_json" '($s + (.|keys))|.[]' <<<"$NEWSHARES")
+  while IFS= read -r k; do
+    [ -n "$k" ] || continue
+    zfs create -p "$POOL/$k" || exit 1
+  done <<<"$keys"
+  init_phase RECOVERY
+  INFO_MNT="$RDX_VAR/info.$CID"; mkdir -p "$INFO_MNT"
+  mount -t exfat "$DEV-part1" "$INFO_MNT" || exit 1
+  # shellcheck disable=SC2086  # one word per share key
+  recovery_txt $keys > "$INFO_MNT/RECOVERY.txt" || exit 1
+  jq -n --arg id "$CID" --arg l "$LABEL" --arg u "$UUID" --arg pool "$POOL" --arg v "$(rdx_shive_version)" --arg h "$(hostname)" \
+        --argjson prof "$prof" --arg pid "$PROFILE" --arg k "$keys" \
+    '{id:$id, label:$l, luks_uuid:$u, pool:$pool, created:(now|todate), shive_version:$v, host:$h,
+      profile:{id:$pid, name:$prof.name, location:$prof.location}, shares:($k|split("\n")|map(select(length>0)))}' \
+    > "$INFO_MNT/cartridge.json" || exit 1
+  sync; umount "$INFO_MNT" || exit 1; rmdir "$INFO_MNT"; INFO_MNT=""
+  init_phase EXPORT
+  zpool export "$POOL" || exit 1; POOL_CREATED=0
+  cryptsetup close "$MAP" || exit 1; MAPPED=0
+  init_phase REGISTER
+  REG=$(jq -c --arg u "$UUID" --argjson s "$slot" --argjson h "$(jq -nc --argjson t "$(date +%s)" --argjson e "${epoch:-0}" '{time:$t,epoch:$e}')" \
+        '.cartridge.luks_uuid=$u | .cartridge.passphrase_slot=$s | .cartridge.header=$h' <<<"$REG")
+  # the pool is already exported: if registering fails, the rollback wipes the cartridge again
+  POOL_CREATED=0
+  $SHIVE_CLI rdx-cart-register <<<"$REG" || exit 1
+  DONE=1; trap - EXIT
+  rm -f "$STATE"
+  rdx_audit cart-init cartridge="$CID" label="$LABEL" luks_uuid="$UUID" profile="$PROFILE"
+  log "cartridge $LABEL [$CID] set up (LUKS $UUID, pool $POOL)"
+  jq -nc --arg id "$CID" --arg l "$LABEL" --arg u "$UUID" --arg pool "$POOL" --arg hb "$RDX_KEYSTORE/headers/$CID.img" --arg k "$keys" \
+    '{id:$id, label:$l, luks_uuid:$u, pool:$pool, header_backup:$hb, shares:($k|split("\n")|map(select(length>0))),
+      sticker:("\($l)  [\($id)]")}'
+}
+
+case "$CMD" in
+  dock-list) cmd_dock_list;; dock-register) cmd_dock_register;; inspect) rdx_inspect;;
+  cartridge) cmd_cartridge;;
+  *) die "usage: shive-rdx-init dock-list | dock-register --byid <id> | inspect | cartridge ... (see the header)";;
+esac

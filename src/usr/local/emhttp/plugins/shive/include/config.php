@@ -100,10 +100,22 @@ function shive_tag_prefix(array $s): string { return 'shive-' . $s['id'] . '-'; 
    copy would survive a config change (e.g. an old cron_expr after the frequency was edited).
    One definition, used by every path that persists a schedule. */
 function shive_strip_derived(array $s): array {
-  unset($s['tag_prefix'], $s['cron_expr'], $s['spec'],
+  // protected datasets are re-added on every load; never persist them, whatever the GUI sends back
+  if (isset($s['exclude_datasets']) && is_array($s['exclude_datasets']))
+    $s['exclude_datasets'] = array_values(array_diff($s['exclude_datasets'], shive_protected_datasets()));
+  unset($s['tag_prefix'], $s['cron_expr'], $s['spec'], $s['exclude_auto'],
         $s['local_target']['cron_expr'], $s['remote_target']['cron_expr'], $s['remote_target']['spec'],
         $s['local_target']['exclude_effective'], $s['remote_target']['exclude_effective']);
   return $s;
+}
+/* Datasets no schedule may ever snapshot or replicate: the RDX key store (keyfiles must not travel
+   into snapshots or to an SSH host). Read straight from rdx.cfg so config.php does not depend on
+   rdx.php. A recursive schedule above one gets it as a derived exclusion (shive_schedule_load);
+   a schedule ON it, or inside it, is rejected (shive_schedule_validate). */
+function shive_protected_datasets(): array {
+  $c = @parse_ini_file(SHIVE_PLG . '/rdx/rdx.cfg', false, INI_SCANNER_RAW) ?: [];
+  $d = trim((string)($c['KEYSTORE_DATASET'] ?? ''), "'\" ");
+  return $d !== '' ? [$d] : [];
 }
 function shive_valid_id(string $id): bool { return (bool)preg_match('/^[0-9a-f]{6}$/', $id); }
 function shive_new_id(): string {
@@ -152,6 +164,10 @@ function shive_schedule_load(string $id): ?array {
     $s['created'] = @filemtime(shive_schedule_file($id)) ?: time();
     shive_atomic_write(shive_schedule_file($id), json_encode(shive_strip_derived($s), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n");
   }
+  $s['exclude_auto'] = [];
+  if ($s['recursive']) foreach (shive_protected_datasets() as $p)
+    foreach ($s['datasets'] as $src)
+      if (str_starts_with($p, $src . '/') && !in_array($p, $s['exclude_datasets'], true)) { $s['exclude_datasets'][] = $p; $s['exclude_auto'][] = $p; }
   $s['tag_prefix'] = shive_tag_prefix($s);
   $r = $s['remote_target'];
   $s['remote_target']['spec'] = $r['host'] !== '' ? sprintf('ssh://%s@%s:%d/%s', $r['user'] ?: 'root', $r['host'], (int)($r['port'] ?: 22), $r['dataset']) : '';
@@ -201,6 +217,8 @@ function shive_schedule_validate(array $s): array {
   if (!shive_valid_name($s['name'] ?? '')) $e[] = 'name: 1-64 characters, no control characters';
   if (empty($s['datasets'])) $e[] = 'at least one dataset required';
   foreach ($s['datasets'] as $d) if (!$isDataset($d)) $e[] = "invalid dataset '$d'";
+  foreach (shive_protected_datasets() as $p) foreach ($s['datasets'] as $d)
+    if ($d === $p || str_starts_with($d, $p . '/')) $e[] = "'$d' is the RDX key store - keyfiles must never be snapshotted or replicated";
   // Exclusions must be shaped like datasets AND actually sit below one of the sources - otherwise a
   // typo silently excludes nothing, which is the failure mode you'd never notice until a restore.
   $under = function (string $x) use ($s) {
@@ -400,6 +418,11 @@ function shive_cron_write(): void {
       if ($s[$k]['enabled'] && $s[$k]['own_schedule'])
         $lines[] = sprintf('%s %s/shive-run %s --send-only %s >/dev/null 2>&1', $s[$k]['cron_expr'], SHIVE_SCRIPTS, $s['id'], $loc);
   }
+  // RDX: daily reminder for cartridges that have not been inserted for a while (read directly,
+  // like shive_protected_datasets, so config.php does not depend on rdx.php)
+  $rdx = @parse_ini_file(SHIVE_PLG . '/rdx/rdx.cfg', false, INI_SCANNER_RAW) ?: [];
+  if (trim((string)($rdx['ENABLED'] ?? ''), "'\" ") === 'yes' && (int)trim((string)($rdx['REMIND_DAYS'] ?? '30'), "'\" ") > 0)
+    $lines[] = sprintf('17 9 * * * %s/shive-rdx-run remind >/dev/null 2>&1', SHIVE_SCRIPTS);
   shive_cron_install(implode("\n", $lines) . "\n");
 }
 
