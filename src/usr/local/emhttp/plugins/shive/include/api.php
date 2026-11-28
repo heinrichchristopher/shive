@@ -8,6 +8,7 @@ require_once __DIR__ . '/zfs.php';
 require_once __DIR__ . '/docker.php';
 require_once __DIR__ . '/retention.php';
 require_once __DIR__ . '/rdx.php';
+require_once __DIR__ . '/progress.php';
 
 header('Content-Type: application/json; charset=utf-8');
 $ident = @parse_ini_file('/boot/config/ident.cfg') ?: [];
@@ -60,7 +61,8 @@ $json = fn(string $k) => json_decode($in[$k] ?? 'null', true);
 
 switch ($op) {
   /* ---- status / config ---- */
-  case 'status':   reply(shive_status_rebuild() + ['rdx' => rdx_tile()]);
+  case 'status':   reply(shive_status_rebuild() + ['rdx' => rdx_tile(), 'progress' => shive_progress()]);
+  case 'progress': reply(['ok' => true, 'jobs' => shive_progress()]);   // polled every few seconds while a job runs
   case 'config':   reply(['ok' => true, 'config' => shive_cfg()]);
   case 'config_save':
     if (!$post) fail('POST');
@@ -236,6 +238,10 @@ switch ($op) {
     // the Keyring tab touches this every 30 s; while it is fresh, an inserted cartridge is not backed up
     if (!$post) fail('POST');
     @mkdir(RDX_VAR, 0700, true); touch(RDX_VAR . '/keyring.open'); reply(['ok' => true]);
+  case 'rdx_keyring_close':
+    // the Keyring tab was left (or closed): an inserted cartridge may be backed up again at once
+    if (!$post) fail('POST');
+    @unlink(RDX_VAR . '/keyring.open'); reply(['ok' => true]);
   case 'rdx_enable':
     if (!$post) fail('POST');
     $v = ($in['value'] ?? '') === 'yes' ? 'yes' : 'no';

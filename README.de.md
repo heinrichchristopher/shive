@@ -16,7 +16,9 @@ https://raw.githubusercontent.com/heinrichchristopher/shive/main/shive.plg
 Shive legt nach Zeitplan ZFS-Snapshots beliebiger Datasets an, räumt sie nach Alter oder
 GFS-Regel auf, stoppt auf Wunsch die Docker-Container, deren Daten auf den Datasets liegen,
 repliziert auf einen zweiten lokalen Pool und/oder einen SSH-Host und lässt einzelne Dateien
-oder ganze Datasets aus der WebGUI zurückholen.
+oder ganze Datasets aus der WebGUI zurückholen. Das RDX-Modul ergänzt eine Offline-Kopie:
+verschlüsselte Wechselkassetten, die beim Einlegen gesichert werden und danach zurück in den
+Schrank wandern.
 
 **Entwicklung.** Entstanden in enger Zusammenarbeit mit Claude (Anthropic). Architekturentscheidungen,
 sämtliche Tests auf echter Hardware (eine produktive Unraid-7.3.2-Box mit echten ZFS-Pools und
@@ -37,7 +39,9 @@ einen zustandsbehafteten Simulator laufen lassen und sechs eigene QC-Runden durc
   - [Replikation](#replikation)
   - [Aufbewahrung (Retention)](#aufbewahrung-retention)
   - [Snapshot-Browser und Wiederherstellung](#snapshot-browser-und-wiederherstellung)
-  - [Dashboard-Kachel und Benachrichtigungen](#dashboard-kachel-und-benachrichtigungen)
+  - [RDX-Kassetten (Offline-Sicherung)](#rdx-kassetten-offline-sicherung)
+  - [Dashboard-Kachel, Fortschritt und Benachrichtigungen](#dashboard-kachel-fortschritt-und-benachrichtigungen)
+  - [Sprache](#sprache)
 - [Wie ein Lauf abläuft](#wie-ein-lauf-abläuft)
 - [Sicherheitsnetze](#sicherheitsnetze)
 - [Kommandozeile](#kommandozeile)
@@ -292,11 +296,45 @@ Vor jeder verändernden Wiederherstellung legt Shive automatisch einen `shive-pr
 Snapshot an. Hat das Ziel-Dataset verknüpfte Container, werden sie dabei gestoppt und wieder
 gestartet – unabhängig davon, ob der Zeitplan Docker-Awareness aktiviert hat.
 
-### Dashboard-Kachel und Benachrichtigungen
+### RDX-Kassetten (Offline-Sicherung)
+
+Kassette einlegen, Shive sichert, wirft aus, und die Kassette kommt zurück in den Schrank –
+außer Reichweite von Ransomware, einem kaputten Pool oder einem Fehler, der schon alle Online-Kopien
+erreicht hat.
+
+- **Verschlüsselt**: LUKS2 mit einem ZFS-Pool auf jeder Kassette. Die automatischen Sicherungen
+  nutzen eine Schlüsseldatei aus einer Schlüsselablage auf einem verschlüsselten Pool; eine
+  Passphrase aus 8 Wörtern je Profil – einmal angezeigt, nie auf dem Server gespeichert – öffnet
+  jede Kassette auch ohne den Server. Wie, steht in `RECOVERY.txt` auf jeder Kassette.
+- **Welcher Stand**: ein frischer Snapshot beim Einlegen oder – bei Datasets eines
+  Docker-aware-Zeitplans – dessen neuester Snapshot, der bei angehaltenen Containern entstand.
+  Ordner ohne ZFS werden live in Durchgängen kopiert. Das Freigabe-Formular sagt, was gilt.
+- **Bremse und Platz**: zuerst ein Probelauf; Massenlöschungen oder -änderungen stoppen die
+  Freigabe (einmal freigeben, wenn gewollt), eine Platzprognose stoppt, bevor eine Kassette
+  überläuft. Auf der Kassette bleiben der aktuelle Stand und ein Vorgänger als Snapshots.
+- **Formatiert nie von selbst**: Eine Kassette wird nur im Assistenten eingerichtet, am
+  registrierten Dock, nach Eintippen ihres Namens. Nur ein vollständig erfolgreicher Lauf wirft aus;
+  sonst bleibt die Kassette geschlossen im Laufwerk, mit Alarm.
+- **Robust**: Array-Stopp, gezogene Kassette oder Absturz mitten in der Sicherung werden
+  aufgeräumt (Wächter, Markierung, Rettung beim nächsten Einlegen); Freigaben lassen sich über
+  einen Kassettensatz verteilen; Erinnerung an Kassetten, die lange nicht eingelegt wurden.
+
+Einrichtung, Ablauf im Detail, Wiederherstellung und Einstellungen: [docs/RDX.md](docs/RDX.md)
+(englisch).
+
+### Dashboard-Kachel, Fortschritt und Benachrichtigungen
 
 Die Kachel auf der Übersichtsseite zeigt je Zeitplan Status, Zeitpunkt des letzten Laufs, den
-Zustand der Sendeziele und eine Gesamtampel (OK / Warnung / Fehler). Sie aktualisiert sich alle
-30 Sekunden ohne Seitenneuladen.
+Zustand der Sendeziele, eine Zeile je RDX-Kassette und eine Gesamtampel (OK / Warnung / Fehler),
+die auch rot wird, wenn die letzte Sicherung einer Kassette fehlschlug, gebremst wurde oder keinen
+Platz hatte. Sie aktualisiert sich alle 30 Sekunden ohne Seitenneuladen.
+
+**Fortschritt.** Ein laufender Auftrag zeigt einen Balken – auf der Dashboard-Kachel, auf seiner
+Karte in den Reitern Zeitpläne und RDX und im Verlauf: was er gerade tut („kopiere zum lokalen
+Ziel", „kopiere photos"), Dataset bzw. Freigabe *n von m*, Prozent, Menge, Geschwindigkeit und
+Restzeit. Übertragungen melden, was `zfs send` gegen die eigene Größenschätzung misst;
+RDX-Kopien werden am Probelauf gemessen. Während ein Auftrag läuft, aktualisieren sich die Balken
+alle 3 Sekunden.
 
 Benachrichtigungen laufen über Unraids eigenes System – **eine pro Lauf**, nicht eine pro
 Dataset oder Container:
@@ -350,6 +388,8 @@ VORPRÜFUNG → STOPPEN → SNAPSHOT → STARTEN → SEND LOKAL → SEND REMOTE 
 | Ziel hat einen neueren Snapshot als die Basis | klare Fehlermeldung statt eines abgelehnten Streams. |
 | Verpasste Läufe (Server war aus) | optionaler Nachholvorgang beim Docker-Start. |
 | Wiederherstellungs-Klone beim Pool-Export | werden beim Aushängen automatisch entfernt. |
+| Array-Stopp während einer RDX-Sicherung | der Lauf wird über seine Prozess-ID beendet, die Kassette exportiert und geschlossen; sie bleibt mit Alarm im Laufwerk. |
+| RDX-Kassette mitten in der Sicherung gezogen | ein Wächter beendet den Lauf mit Alarm; beim nächsten Einlegen wird der offene Zustand sauber geschlossen und erneut gesichert. |
 
 ---
 
@@ -369,6 +409,9 @@ shive-prune --sched <id> --location source|local|remote --dataset <ds> \
 shive-restore stage|unstage|file|dataset|dr …
 shive-recover [--quiet]
 shive-discover [--refresh]
+
+shive-rdx-run [--no-eject] | release | eject | recover | remind   # RDX – siehe docs/RDX.md
+shive-rdx-init | shive-rdx-keys | shive-rdx-retire …
 ```
 
 `--dry-run` protokolliert jeden verändernden Befehl, ohne ihn auszuführen.
@@ -387,6 +430,8 @@ shive-discover [--refresh]
 | `/boot/config/plugins/shive/shive.cron` | erzeugte Cron-Zeilen |
 | `/var/local/shive/` | Laufzeitzustand, Locks, Discovery-Cache (flüchtig) |
 | `/var/log/shive/<id>/` | Logs je Lauf (flüchtig, Pfad umstellbar), begrenzt auf die neuesten 200 je Zeitplan |
+| `/boot/config/plugins/shive/rdx/` | RDX-Einstellungen, Passphrase-Profile (ohne Geheimnisse), Kassetten und Freigaben |
+| Schlüsselablage (Ordner auf einem verschlüsselten Pool) | RDX-Schlüsseldateien, LUKS-Header-Sicherungen, Passphrase-Prüfcontainer |
 
 Alles Dauerhafte liegt auf dem USB-Stick und übersteht Neustarts; Laufzeitkram liegt bewusst im
 RAM, um Schreibzugriffe auf den Stick gering zu halten. Ausgediente Status-Dateien werden aus
@@ -432,13 +477,18 @@ Ausführlicher in [`docs/TESTING.md`](docs/TESTING.md).
   Zwei Zeitpläne dürfen denselben Namen tragen; unterschieden werden sie an der ID.
 - **Der Remote-Host** braucht SSH-Login per Schlüssel ohne Passwortabfrage sowie `zfs`, `find`
   und `rsync` im Pfad. Die Einrichtung des Schlüssels erfolgt außerhalb des Plugins.
+- **RDX**: Ein Prozess, der nach dem Ziehen einer Kassette mitten im Schreiben im Kernel hängt,
+  lässt sich nur durch einen Neustart lösen (Shive sagt das im Alarm; der vorherige Stand auf der
+  Kassette ist sicher). Ordner ohne ZFS werden live kopiert und sind nur so konsistent wie ihr
+  letzter Durchgang.
 
 ---
 
 ## Voraussetzungen
 
 Unraid ab 7.2 (angepasste WebGUI-Struktur, ZFS 2.3). Verwendete Programme:
-`zfs`, `zpool`, `jq`, `docker`, `php`, `rsync`, `flock`, `findmnt` – alle in Unraid enthalten.
+`zfs`, `zpool`, `jq`, `docker`, `php`, `rsync`, `flock`, `findmnt`, für RDX zusätzlich
+`cryptsetup`, `sgdisk`, `mkfs.exfat`, `at` – alle in Unraid enthalten.
 
 ---
 
@@ -450,6 +500,7 @@ Lizenz (Namensnennung erforderlich) – siehe [NOTICE.md](NOTICE.md).
 
 ## Weitere Dokumentation
 
+- [`docs/RDX.md`](docs/RDX.md) – das RDX-Modul: Einrichtung, Ablauf, Wiederherstellung, Einstellungen
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) – Aufbau, Entwurfsentscheidungen, behobene Fehler
 - [`docs/TESTING.md`](docs/TESTING.md) – ausführliche Testanleitung für ein Live-System
 - [`test/README.md`](test/README.md) – Simulationsumgebung für Regressionstests

@@ -193,6 +193,13 @@ elif cmd == 'export':
     if p not in s['pools']: die("cannot open '%s': no such pool" % p)
     pm = s['pools'][p]; st = store_for(pm['device'])
     if st is None: die("cannot export '%s': pool I/O is currently suspended" % p)
+    # test hook: /tmp/fakezpool.busy holds a number - that many exports fail with "busy" (a forced one
+    # only when it is 50 or more: stuck for good)
+    if os.path.exists('/tmp/fakezpool.busy'):
+        n = int(open('/tmp/fakezpool.busy').read().strip() or 0)
+        if n > 0 and ('-f' not in f or n >= 50):
+            if n < 50: open('/tmp/fakezpool.busy', 'w').write(str(n - 1))
+            die("cannot export '%s': pool is busy" % p)
     alt = pm.get('altroot', '')
     for n in children(s, p):
         mpth = s['ds'][n]['props']['mountpoint']
@@ -219,6 +226,8 @@ elif cmd == 'export':
     s['pools'].pop(p); save(s)
     if os.path.exists('/tmp/fakezpool.after-export'):        # test hook: runs right after an export
         os.system('bash /tmp/fakezpool.after-export')
+elif cmd == 'clear':
+    if a[1] not in s['pools']: die("cannot open '%s': no such pool" % a[1])
 elif cmd == 'import':
     f, o, O, rest = parse(a[1:], ['-d', '-R', '-c'])
     dirs = [f['-d']] if '-d' in f else ['/dev/mapper']

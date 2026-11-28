@@ -41,6 +41,15 @@ check "head.php: the catalog reaches the browser in German"   "php -r 'require \
 check "notification in German"                                "grep -F 'RDX: neue Kassette' /tmp/notify.log >/dev/null && grep -F 'Keine Sicherung, solange das Array gestoppt ist' /tmp/notify.log >/dev/null"
 check "the log stays English"                                 "grep -F 'RDX: new cartridge' '$LOGT' >/dev/null && ! grep -F 'neue Kassette' '$LOGT' >/dev/null"
 
+# notification layout: one fact per line joined with <br>, HTML escaped, containers as a count + a message
+: > /tmp/notify.log
+( source "$SRC/scripts/lib/common.sh"; notify normal "Shive [x]: success" $'Snapshot: shive-abc123-28112026-0500\nLocal copy: ok\nContainers: 2 stopped and started' Shive 'Containers: a, b<c>' )
+check "notification: German lines joined with <br>, count in the description"  "grep -F 'Snapshot: shive-abc123-28112026-0500<br>Lokale Kopie: ok<br>Container: 2 gestoppt und wieder gestartet' /tmp/notify.log >/dev/null"
+check "notification: the names are the long message, HTML-escaped, in German"  "grep -F -- '-m Container: a, b&lt;c&gt;' /tmp/notify.log >/dev/null"
+check "no tab-title or asset URL depends on file mtimes (the package zeroes them)" "! grep -n 'filemtime' $SRC/include/head.php $SRC/Shive*.page"
+check "assets: ?v= is a content hash - follows the content, not the mtime"  "php $HERE/asset-check.php"
+check "tab titles are also translated in the browser (nav rendered before the pack file exists)" "grep -qF 'TABS.indexOf(k) >= 0 && I18N[k]' $SRC/js/shive.js"
+
 # every message the suite produced (minus scripted test noise) has a German form
 # (a line without a space is data - a snapshot name as the description of "snapshot deleted")
 { sed -n -e 's/^NOTIFY: //p' -e 's/^\(ERROR\|WARN\|error\|warning\|stop\): //p' "$SHIVE_TEST_CORPUS"
@@ -51,7 +60,7 @@ check "every message the suite produced translates ($(wc -l < /tmp/i18n-corpus.t
 [ -s /tmp/i18n-untranslated.txt ] && sed 's/^/        untranslated: /' /tmp/i18n-untranslated.txt | head -40
 
 # every message format in the scripts has a German entry - also the ones the suite never triggers
-python3 "$HERE/i18n-formats.py" "$SRC"/scripts/shive-* "$SRC"/scripts/lib/*.sh "$SRC"/event/* > /tmp/i18n-formats.txt
+python3 "$HERE/i18n-formats.py" "$SRC"/scripts/shive-* "$SRC"/scripts/lib/*.sh "$SRC"/event/* "$SRC"/include/*.php > /tmp/i18n-formats.txt
 check "every message format in the scripts has German ($(wc -l < /tmp/i18n-formats.txt) formats)" "php $HERE/i18n.php formats /tmp/i18n-formats.txt"
 TR() { php -r 'define("SHIVE_LANG_FORCE", "de"); require $argv[1]; echo shive_tr($argv[2]);' "$SRC/include/i18n.php" "$1"; }
 R='target tank/x exists and has snapshots of this schedule, but none is shared with pin/x any more and there is no bookmark to continue from. Nothing was changed. Reset replication for this target%s: move or destroy tank/x; the next run then sends a full copy'

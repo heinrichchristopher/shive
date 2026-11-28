@@ -22,6 +22,8 @@
      rdx-brake <share> <cart> [--dest DIR] [--totals JSON]
                                     stdin: rsync '%i %l %n' dry-run lines -> brake verdict JSON
      rdx-fill <capacity> <used> <new> <changed>   fill forecast JSON
+     rdx-ids                        every cartridge id, one per line (their snapshot names are RDX's own)
+     rdx-source-mode <dataset>      which snapshot a backup reads: fresh (own) or the Docker-aware schedule's
      rdx-cfg-set                    stdin: JSON settings to merge into rdx.cfg (validated)
      rdx-keystore-status            traffic light of the key store as JSON
      rdx-audit <action> [k=v ...]   append a line to the key store's audit.log (never secrets)
@@ -166,6 +168,8 @@ switch ($cmd) {
     $err = is_array($in) ? rdx_cfg_save(array_map('strval', $in)) : ['invalid JSON'];
     foreach ($err as $e) fwrite(STDERR, $e . "\n");
     exit($err ? 1 : 0);
+  case 'rdx-ids': foreach (array_keys(rdx_load_cartridges()['cartridges']) as $id) echo $id, "\n"; break;
+  case 'rdx-source-mode': $out(rdx_source_mode((string)($argv[2] ?? ''))); break;
   case 'rdx-keystore-status': $out(rdx_keystore_status()); break;
   case 'rdx-audit':
     $kv = [];

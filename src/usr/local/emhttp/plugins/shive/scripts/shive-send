@@ -42,6 +42,20 @@ pipe_send() { # <zfs send args...>  ->  runs the send|receive pipeline into $T_D
   local est; est=$(zfs send -nvP "$@" 2>/dev/null | awk '/^size/{print $2}')
   log "send: zfs send $* -> [$T_TYPE] $T_DS (est. $(numfmt --to=iec "${est:-0}" 2>/dev/null || echo "$est") bytes)"
   [ "$DRY_RUN" = 1 ] && { log "DRY-RUN: zfs send $* | $(recv_cmd)"; return 0; }
+  if [ -n "${SHIVE_PROGRESS:-}" ]; then
+    # Progress for the WebGUI (include/progress.php reads the file): -vP only adds reports on
+    # stderr - one header line per snapshot, the total, then the bytes sent once a second. The
+    # stream and its base are the same as without it. Whatever else zfs send says is passed on.
+    local rc
+    printf '#start\t%s\t%s\t%s\t%s\n' "$(date +%s)" "${est:-0}" "$SRC_DS" "${SHIVE_PROGRESS_STEP:-}" > "$SHIVE_PROGRESS"
+    if [ "$T_TYPE" = local ]; then
+      zfs send -vP "$@" 2>>"$SHIVE_PROGRESS" | $(recv_cmd); rc=$?
+    else
+      zfs send -vP "$@" 2>>"$SHIVE_PROGRESS" | $(t_ssh_cmd) "$(printf '%q ' $(recv_cmd))"; rc=$?
+    fi
+    grep -avE $'^(#|full\t|incremental\t|size\t|[0-9]{2}:[0-9]{2}:[0-9]{2}\t|resume token|\t| )' "$SHIVE_PROGRESS" >&2 || true
+    return $rc
+  fi
   if [ "$T_TYPE" = local ]; then
     zfs send "$@" | $(recv_cmd)
   else
@@ -144,6 +158,20 @@ if t_dataset_exists "$T_DS"; then
 else
   log "target absent - full send"
   pipe_send $RFLAG $WFLAG "$FROM" || die "send/receive failed"
+fi
+
+# RDX takes short-lived snapshots of its own (shive-<cartridge id>-...) while it reads a dataset. A -I
+# stream sent in the meantime carries them along, and on the target nothing would ever remove them
+# (retention only knows this schedule's prefix). They have no use there: remove what arrived.
+if [ "$DRY_RUN" != 1 ]; then
+  rdx_re=$($SHIVE_CLI rdx-ids 2>/dev/null | paste -sd'|' -)
+  if [ -n "$rdx_re" ]; then
+    mapfile -t rdx_snaps < <(t_exec zfs list -H -o name -t snapshot $( [ $REC = 1 ] && echo -r || echo -d 1 ) "$T_DS" 2>/dev/null \
+                             | grep -E "@shive-($rdx_re)-[0-9]{8}-[0-9]{4}(-[0-9]{2})?\$" || true)
+    for s in "${rdx_snaps[@]}"; do
+      t_exec zfs destroy "$s" </dev/null && log "removed $s from the target - an RDX snapshot the stream carried along"
+    done
+  fi
 fi
 
 # Reconcile the shive:important flag for every snapshot both sides share. Needed because a flag

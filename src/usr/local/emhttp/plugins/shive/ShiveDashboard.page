@@ -5,7 +5,7 @@ Cond="version_compare(parse_ini_file('/etc/unraid-version')['version'],'7.2.0-be
 /* Shive dashboard tile (Unraid >= 7.2 responsive tile structure).
    Everything is emitted from PHP: raw HTML outside a PHP block would be mangled by the
    .page markdown pass. Live refresh every 30 s via js/shive-tile.js -> api.php?op=status */
-require_once '/usr/local/emhttp/plugins/shive/include/i18n.php';
+require_once '/usr/local/emhttp/plugins/shive/include/config.php';   // also loads i18n.php
 $shiveTitle = htmlspecialchars(shive_t('Shive ZFS snapshots'), ENT_QUOTES); $shiveSub = htmlspecialchars(shive_t('ZFS snapshots & replication'), ENT_QUOTES);
 $shiveOpen = htmlspecialchars(shive_t('Open Shive'), ENT_QUOTES); $shiveLoading = htmlspecialchars(shive_t('loading…'), ENT_QUOTES);
 $shiveStatus = json_decode((string)@file_get_contents('/var/local/shive/status.json'), true) ?: ['health' => 'warning', 'schedules' => []];
@@ -27,10 +27,8 @@ $mytiles['shive']['column2'] = <<<EOT
 <tr><td><div id='shive-tile-body'>{$shiveLoading}</div></td></tr>
 </tbody>
 EOT;
-$shiveV = @filemtime('/usr/local/emhttp/plugins/shive/js/shive-tile.js') ?: 0;
-echo "<link rel='stylesheet' href='/plugins/shive/css/shive-tile.css?v=$shiveV'>";
+echo "<link rel='stylesheet' href='" . shive_asset('css/shive-tile.css') . "'>";
 echo shive_i18n_script();
-$shiveJsV = @filemtime('/usr/local/emhttp/plugins/shive/js/shive.js') ?: 0;
-echo "<script src='/plugins/shive/js/shive.js?v=$shiveJsV'></script>";   // Shive.util (t, phases)
-echo "<script src='/plugins/shive/js/shive-tile.js?v=$shiveV'></script>";
+echo "<script src='" . shive_asset('js/shive.js') . "'></script>";   // Shive.util (t, phases)
+echo "<script src='" . shive_asset('js/shive-tile.js') . "'></script>";
 ?>

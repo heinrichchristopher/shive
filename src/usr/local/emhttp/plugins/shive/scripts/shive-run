@@ -88,6 +88,7 @@ target_for() { echo "$1/${2##*/}"; }   # <target-root> <source-ds>
 finalize() {
   local rc=$?
   trap - EXIT INT TERM
+  rm -f "$SHIVE_VAR/progress/$STATEKEY.send"
   phase FINALIZE
   guard_resume || rc=2
   local status="success"
@@ -100,22 +101,24 @@ finalize() {
   #      moved away below - reading after the mv silently yields empty strings, and an empty
   #      string is != 0, which used to fire a bogus "container resume FAILED" on every run.
   local snap; snap=$(state_get .snapshot)
-  # the description is built from parts that are message formats of their own ("snapshot %s",
-  # "local: %s", "containers: %s", one error per line) - so it can be translated part by part
-  local summary; summary=$(state_get '(["snapshot \($s)"] + (.sends|to_entries|map("\(.key): \(.value.status)"))
-    + ([.containers[]|select(.running)|.name] | if length > 0 then ["containers: " + join(", ")] else [] end)) | join("; ")' --arg s "${snap:-n/a}")
+  # One fact per line, each a message format of its own (translated part by part). The container
+  # count is in the description, the names are the long form (message).
+  local summary; summary=$(state_get '(["Snapshot: \($s)"]
+    + (.sends|to_entries|map((if .key == "local" then "Local copy: " else "Remote copy: " end) + .value.status))
+    + ([.containers[]|select(.running)] | if length > 0 then ["Containers: \(length) stopped and started"] else [] end)) | join("\n")' --arg s "${snap:-n/a}")
+  local cmsg; cmsg=$(state_get '[.containers[]|select(.running)|.name] | if length > 0 then "Containers: " + join(", ") else "" end')
   local nfail; nfail=$(state_get '.resume_failed // [] | length')
   local errs; errs=$(state_get '.errors|join("\n")'); local warns; warns=$(state_get '.warnings|join("\n")')
   local down; down=$(state_get '(.resume_failed // [])|join(", ")')
   if [ "${nfail:-0}" != 0 ]; then
     notify alert "Shive [$SCHED_NAME]: container resume FAILED" \
-      "Containers still DOWN: $down. Start them manually!"$'\n'"$summary" "Shive: container resume FAILED"
+      "Containers still DOWN: $down. Start them manually!"$'\n'"$summary" "Shive: container resume FAILED" "$cmsg"
   elif [ "$status" = failed ]; then
-    notify alert "Shive [$SCHED_NAME${SEND_ONLY:+ / $SEND_ONLY send}]: job failed" "$errs"$'\n'"$summary"
+    notify alert "Shive [$SCHED_NAME${SEND_ONLY:+ / $SEND_ONLY send}]: job failed" "$errs"$'\n'"$summary" Shive "$cmsg"
   elif [ "$status" = warning ]; then
-    notify warning "Shive [$SCHED_NAME]: completed with warnings" "$warns"$'\n'"$summary"
+    notify warning "Shive [$SCHED_NAME]: completed with warnings" "$warns"$'\n'"$summary" Shive "$cmsg"
   elif [ "$NOTIFY_ON_SUCCESS" = yes ] && [ "$(sq "$SCHED_JSON" .notify_success)" = true ]; then
-    notify normal "Shive [$SCHED_NAME${SEND_ONLY:+ / $SEND_ONLY send}]: success" "$summary"
+    notify normal "Shive [$SCHED_NAME${SEND_ONLY:+ / $SEND_ONLY send}]: success" "$summary" Shive "$cmsg"
   fi
   # persist compact last-status to flash (small file, once per run), then retire the state file
   if [ "$DRY_RUN" = 1 ]; then
@@ -263,9 +266,10 @@ send_failure_reason() { grep -o 'FATAL: .*' "$LOG_FILE" 2>/dev/null | tail -1 | 
 #                               to add optional arguments; the values are fixed literals
 do_send() { # <location> <target-root-spec> <excluded...>
   local loc="$1" root="$2"; shift 2
-  local excl=("$@") ok=1 ds tgt spec r
+  local excl=("$@") ok=1 ds tgt spec r n=0
   phase "SEND_${loc^^}"
   for ds in "${DATASETS[@]}"; do
+    n=$((n + 1)); export SHIVE_PROGRESS_STEP="$n/${#DATASETS[@]}"
     t_parse "$root"; tgt=$(target_for "$T_DS" "$ds")
     [ "$T_TYPE" = local ] && spec="local:$tgt" || spec="${root%/$T_DS}/$tgt"
 
@@ -302,8 +306,11 @@ do_send() { # <location> <target-root-spec> <excluded...>
   if [ $ok = 1 ]; then state_set '.sends[$l]={status:"ok",snapshot:$s,finished:$t}' --arg l "$loc" --arg s "$SNAP" --arg t "$(date -Is)"
   else state_set '.sends[$l]={status:"failed",snapshot:$s}' --arg l "$loc" --arg s "$SNAP"; fi
 }
+# the WebGUI's progress bar for the sends (tmpfs; written by shive-send, read by include/progress.php)
+mkdir -p "$SHIVE_VAR/progress"; export SHIVE_PROGRESS="$SHIVE_VAR/progress/$STATEKEY.send"
 [ "$SEND_LOCAL"  = true ] && do_send local  "local:$LOCAL_DS" "${EXCLUDE_LOCAL[@]}"
 [ "$SEND_REMOTE" = true ] && do_send remote "$REMOTE_SPEC" "${EXCLUDE_REMOTE[@]}"
+rm -f "$SHIVE_PROGRESS"
 
 # ---- PRUNE ------------------------------------------------------------------
 if [ $NO_PRUNE = 0 ]; then

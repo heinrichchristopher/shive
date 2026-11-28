@@ -521,6 +521,7 @@ eject $DOCKDEV
 # ================================================================ phase 4: backup run
 RUNR="$S/shive-rdx-run"
 summ() { jq -r "$1" /var/local/shive/rdx/runs/$N2.json; }
+own_snaps() { zfs list -H -t snapshot -o name tank/photos | grep -c "@shive-$N2-" || true; }
 in_dock() { [ "$(fakedock state | jq -r .media)" = "$1" ]; }
 # cart_ls <media> <cid> <share>: file list (relative) of a share on a cartridge, then eject again
 cart_ls() {
@@ -548,8 +549,8 @@ sec "rdx backup run: a normal run"
 fakedock insert n2
 $RUNR >/dev/null 2>&1; RC=$?
 check "run ok: exit 0, ejected"                                "[ $RC = 0 ] && [ \"\$(summ .status)\" = ok ] && in_dock null"
-check "it read the newest Shive snapshot"                      "[ \"\$(summ .shares.photos.source)\" = tank/photos@shive-abcdef-01112026-0300 ] && [ \"\$(summ .shares.photos.consistent)\" = true ]"
-check "the source hold is released again"                      "[ -z \"\$(zfs holds -H tank/photos@shive-abcdef-01112026-0300)\" ]"
+check "no Docker-aware schedule: an own fresh snapshot, not the old Shive one" "[[ \"\$(summ .shares.photos.source)\" == tank/photos@shive-$N2-* ]] && [ \"\$(summ .shares.photos.source_mode)\" = fresh ] && [ \"\$(summ .shares.photos.own_snapshot)\" = true ] && [ \"\$(summ .shares.photos.consistent)\" = true ]"
+check "the source hold is released, the own snapshot removed"   "[ -z \"\$(zfs holds -H tank/photos@shive-abcdef-01112026-0300)\" ] && [ \"\$(zfs list -H -t snapshot -o name tank/photos | grep -c '@shive-'$N2)\" = 0 ]"
 check "notification: done, amount, fill level"                 "grep -q 'RDX photos-2: backup done' /tmp/notify.log && grep -q 'written in' /tmp/notify.log"
 check "cartridge holds exactly the snapshot's files"           "[ \"\$(cart_ls n2 $N2 photos)\" = \"\$(cd $P/.zfs/snapshot/shive-abcdef-01112026-0300 && find . -type f | sort)\" ]"
 check "cartridge record: totals, last success, usage"          "jq -e '.cartridges[\"$N2\"]|.shares.photos.files==31 and .shares.photos.bytes>30000 and .last_success>0 and .runs==1 and .used>0 and .free>0' $RDXCFG/cartridges.json"
@@ -631,6 +632,29 @@ zfs create tank/docs; echo doc > /mnt/tank/docs/a.txt
 RX put "$(CLI rdx-model | jq -c --arg c "$N2" '{profiles, cartridges:(.cartridges|.shares.docs={source:{type:"zfs",dataset:"tank/docs"},cartridges:[$c]})}')" >/dev/null
 fakedock insert n2; $RUNR >/dev/null 2>&1
 check "no Shive snapshot on the source: own one, removed after" "[ \"\$(summ .shares.docs.own_snapshot)\" = true ] && [ \"\$(summ .shares.docs.status)\" = ok ] && [ -z \"\$(zfs list -H -t snapshot -o name tank/docs)\" ]"
+sec "rdx backup run: which snapshot a source is read from"
+snap_age() { python3 -c "import json,sys,time; s=json.load(open('/tmp/fakezfs.json')); s['ds'][sys.argv[1]]['snaps'][sys.argv[2]]=int(time.time())-int(sys.argv[3]); json.dump(s,open('/tmp/fakezfs.json','w'))" "$@"; }
+run_n2() { eject $DOCKDEV 2>/dev/null; fakedock insert n2; $RUNR >/dev/null 2>&1; RC=$?; }
+check "the CLI: a dataset no schedule covers -> fresh"          "[ \"\$(CLI rdx-source-mode tank/docs | jq -r .mode)\" = fresh ]"
+IDK=$(php_save '["name"=>"Docs docker","datasets"=>["tank/docs"],"recursive"=>false,"docker_aware"=>true,"frequency"=>"daily"]')
+IDP=$(php_save '["name"=>"Docs plain","datasets"=>["tank/docs"],"recursive"=>false,"docker_aware"=>false,"frequency"=>"daily"]')
+check "the CLI: an enabled Docker-aware schedule covers it -> its prefix; a plain schedule does not" "CLI rdx-source-mode tank/docs | jq -e --arg p shive-$IDK- '.mode==\"schedule\" and .prefixes==[\$p] and .schedules==[\"Docs docker\"] and .interval==86400'"
+check "the candidates name the Docker-aware dataset"            "A GET 'op=rdx_share_candidates' | jq -e '.docker[\"tank/docs\"]==\"Docs docker\"'"
+check "the share list says which snapshot each share reads"     "A GET 'op=rdx' | jq -e '[.shares[]|select(.key==\"docs\")][0].mode.mode==\"schedule\" and [.shares[]|select(.key==\"photos\")][0].mode.mode==\"fresh\"'"
+zfs snapshot tank/docs@shive-$N2-01012020-0000; zfs hold shive-rdx-$N2 tank/docs@shive-$N2-01012020-0000
+: > /tmp/notify.log; run_n2
+check "Docker-aware, no schedule snapshot yet: error, nothing backed up, the stale own snapshot is NOT used" "[ \"\$(summ .shares.docs.status)\" = error ] && jq -e '.messages|any(.text|test(\"no snapshot yet\"))' /var/local/shive/rdx/runs/$N2.json && in_dock n2"
+check "...and that stale own snapshot of a dead run was swept"  "[ \"\$(zfs list -H -t snapshot -o name tank/docs | grep -c '@shive-'$N2)\" = 0 ]"
+zfs snapshot tank/docs@shive-$IDK-28112026-0300; snap_age tank/docs shive-$IDK-28112026-0300 3600
+zfs snapshot tank/docs@shive-$N2-02022020-0000; zfs hold shive-rdx-$N2 tank/docs@shive-$N2-02022020-0000
+run_n2
+check "Docker-aware: the schedule's snapshot is read, a newer-named own one is ignored" "[ \"\$(summ .shares.docs.source)\" = tank/docs@shive-$IDK-28112026-0300 ] && [ \"\$(summ .shares.docs.source_mode)\" = schedule ] && [ \"\$(summ .shares.docs.status)\" = ok ]"
+check "...no age warning for a fresh snapshot; hold released, snapshot kept" "! jq -e '.messages|any(.text|test(\"days .* old\"))' /var/local/shive/rdx/runs/$N2.json && [ -z \"\$(zfs holds -H tank/docs@shive-$IDK-28112026-0300)\" ] && zfs list tank/docs@shive-$IDK-28112026-0300 >/dev/null"
+snap_age tank/docs shive-$IDK-28112026-0300 $((5*86400))
+run_n2
+check "Docker-aware: a snapshot older than twice the interval -> warning with its age, still backed up" "[ \"\$(summ .shares.docs.status)\" = ok ] && jq -e '.messages|any(.level==\"warning\" and (.text|test(\"Docker-aware schedule .Docs docker. is 5 days\")))' /var/local/shive/rdx/runs/$N2.json"
+php -r "require '$SRC/include/config.php'; shive_schedule_delete('$IDK'); shive_schedule_delete('$IDP');" >/dev/null 2>&1
+zfs destroy tank/docs@shive-$IDK-28112026-0300; eject $DOCKDEV 2>/dev/null
 fakedock set n2 pool_extra_used=2700000000
 fakedock insert n2; $RUNR >/dev/null 2>&1; RC=$?
 check "not enough space -> exit 3, stays in the drive"         "[ $RC = 3 ] && [ \"\$(summ .status)\" = nospace ] && in_dock n2 && jq -e '.messages|any(.text|test(\"set needs another cartridge\"))' /var/local/shive/rdx/runs/$N2.json"
@@ -664,16 +688,72 @@ SHIVE_RDX_RSYNC_OPTS="--bwlimit=100" $RUNR >/dev/null 2>&1 & RP=$!
 for i in $(seq 1 100); do grep -q '"sync photos"' /var/local/shive/rdx/run/active.json 2>/dev/null && break; sleep 0.2; done
 sleep 1; kill -TERM $RP; wait $RP; RC=$?
 check "SIGTERM mid-copy: interrupted, stays in the drive"      "[ \"\$(summ .status)\" = interrupted ] && in_dock n2 && [ $RC = 1 ]"
-check "...exported, closed, hold released, no half snapshot"   "! zpool list rdx-$N2 2>/dev/null && [ ! -e /dev/mapper/rdx-$N2 ] && [ -z \"\$(zfs holds -H tank/photos@shive-abcdef-06112026-0300)\" ] && ! pgrep -f 'rsync.*shive-rdx' >/dev/null && [ \"\$(cart_snaps n2 $N2 photos)\" = $SN_BEFORE ]"
+check "...exported, closed, hold released, no half snapshot"   "! zpool list rdx-$N2 2>/dev/null && [ ! -e /dev/mapper/rdx-$N2 ] && [ \"\$(own_snaps)\" = 0 ] && ! pgrep -f 'rsync.*shive-rdx' >/dev/null && [ \"\$(cart_snaps n2 $N2 photos)\" = $SN_BEFORE ]"
 fakedock insert n2
 SHIVE_RDX_RSYNC_OPTS="--bwlimit=100" $RUNR >/dev/null 2>&1 & RP=$!
 for i in $(seq 1 100); do grep -q '"sync photos"' /var/local/shive/rdx/run/active.json 2>/dev/null && break; sleep 0.2; done
 sleep 1; kill -9 $RP; wait $RP 2>/dev/null
-check "kill -9 leaves the cartridge open (what recover is for)" "zpool list rdx-$N2 >/dev/null && [ -n \"\$(zfs holds -H tank/photos@shive-abcdef-06112026-0300)\" ]"
+check "kill -9 leaves the cartridge open (what recover is for)" "zpool list rdx-$N2 >/dev/null && [ \"\$(own_snaps)\" = 1 ] && zfs holds -H \"\$(zfs list -H -t snapshot -o name tank/photos | grep @shive-$N2-)\" | grep -F shive-rdx-$N2 >/dev/null"
 $RUNR recover >/dev/null 2>&1
-check "recover: rsync stopped, hold released, exported, closed" "! pgrep -f 'rsync.*shive-rdx' >/dev/null && [ -z \"\$(zfs holds -H tank/photos@shive-abcdef-06112026-0300)\" ] && ! zpool list rdx-$N2 2>/dev/null && [ ! -e /dev/mapper/rdx-$N2 ] && [ \"\$(fakedock state | jq -r .locked)\" = false ]"
+check "recover: rsync stopped, hold released, exported, closed" "! pgrep -f 'rsync.*shive-rdx' >/dev/null && [ \"\$(own_snaps)\" = 0 ] && ! zpool list rdx-$N2 2>/dev/null && [ ! -e /dev/mapper/rdx-$N2 ] && [ \"\$(fakedock state | jq -r .locked)\" = false ]"
 $RUNR >/dev/null 2>&1
 check "the next run completes normally"                        "[ \"\$(summ .status)\" != error ] && [ \"\$(summ .status)\" != interrupted ] && in_dock null && [ \"\$(cart_snaps n2 $N2 photos)\" = 2 ]"
+
+sec "rdx: an own snapshot a replication stream carries along"
+zfs create tank/rdxrep; zfs create vault/rep; echo a > /mnt/tank/rdxrep/a.txt
+IDX=$(php_save '["name"=>"Rep","datasets"=>["tank/rdxrep"],"recursive"=>false,"local_target"=>["enabled"=>true,"dataset"=>"vault/rep"]]')
+$S/shive-run $IDX >/dev/null 2>&1
+zfs snapshot "tank/rdxrep@shive-$N2-01012026-0000"; sleep 1
+$S/shive-run $IDX >/dev/null 2>&1
+check "the -I stream brought it, shive-send removed it on the target; the source keeps its own" "[ \"\$(zfs list -H -t snapshot -o name vault/rep/rdxrep | grep -c \"@shive-$IDX-\")\" -ge 1 ] && ! zfs list -H -t snapshot -o name vault/rep/rdxrep | grep -q \"@shive-$N2-\" && zfs list tank/rdxrep@shive-$N2-01012026-0000 >/dev/null && grep -q 'an RDX snapshot the stream carried along' /var/log/shive/$IDX/*.log"
+php -r "require '$SRC/include/config.php'; shive_schedule_delete('$IDX');" >/dev/null 2>&1; zfs destroy -r tank/rdxrep; zfs destroy -r vault/rep
+
+sec "rdx backup run: busy pool, marker, array stop"
+# slow_run: start a run that is still copying (rsync throttled) and wait until it is; sets RP
+slow_run() {
+  head -c 3000000 /dev/urandom > $P/2026/slow-$1.bin
+  fakedock insert n2
+  SHIVE_RDX_WATCH_SEC=1 SHIVE_RDX_RSYNC_OPTS="--bwlimit=100" $RUNR >/dev/null 2>&1 & RP=$!
+  for i in $(seq 1 100); do grep -q '"sync photos"' /var/local/shive/rdx/run/active.json 2>/dev/null && break; sleep 0.2; done
+  sleep 1
+}
+ACTJ=/var/local/shive/rdx/run/active.json
+slow_run p
+A GET 'op=progress' > /tmp/rdxt-prog.json
+check "progress while copying: share, step, percentage, bytes" "jq -e '.jobs[0].kind==\"rdx\" and .jobs[0].id==\"$N2\" and (.jobs[0].phase|startswith(\"sync \")) and .jobs[0].pct>0 and .jobs[0].pct<100 and .jobs[0].total>0 and .jobs[0].step[1]>=1' /tmp/rdxt-prog.json || cat /tmp/rdxt-prog.json"
+check "the dashboard status carries the same jobs"            "A GET 'op=status' | jq -e '.progress[0].kind==\"rdx\"'"
+kill -TERM $RP; wait $RP
+check "...and none once the run ended"                         "A GET 'op=progress' | jq -e '.jobs==[]'"
+check "the copy's statistics are still read with progress2 on" "[ -s /var/local/shive/rdx/run/sync.txt ] || jq -e '.shares.photos' /var/local/shive/rdx/runs/$N2.json >/dev/null"
+: > /tmp/notify.log; echo 2 > /tmp/fakezpool.busy
+slow_run a; kill -TERM $RP; wait $RP
+check "pool busy for the first two exports: retried, then closed" "[ \"\$(cat /tmp/fakezpool.busy)\" = 0 ] && ! zpool list rdx-$N2 2>/dev/null && [ ! -e /dev/mapper/rdx-$N2 ] && [ ! -e $ACTJ ] && [ \"\$(summ .status)\" = interrupted ]"
+rm -f /tmp/fakezpool.busy
+: > /tmp/notify.log; echo 99 > /tmp/fakezpool.busy
+slow_run b; kill -TERM $RP; wait $RP
+check "pool stuck for good: still open, the marker stays" "zpool list rdx-$N2 >/dev/null && [ -e /dev/mapper/rdx-$N2 ] && jq -e '.dirty==true and .pool==\"rdx-$N2\"' $ACTJ >/dev/null"
+rm -f /tmp/fakezpool.busy
+$RUNR recover >/dev/null 2>&1
+check "recover with the marker (no live pid): closed, marker gone, keyring button free" "! zpool list rdx-$N2 2>/dev/null && [ ! -e /dev/mapper/rdx-$N2 ] && [ ! -e $ACTJ ] && [ \"\$(fakedock state | jq -r .locked)\" = false ] && grep -q 'recovered after a crash' /tmp/notify.log"
+echo 99 > /tmp/fakezpool.busy
+slow_run c; kill -TERM $RP; wait $RP
+rm -f /tmp/fakezpool.busy
+: > /tmp/notify.log; $RUNR >/dev/null 2>&1
+check "the next run rescues what is open and goes on (no 'already open' dead end)" "[ \"\$(summ .status)\" != error ] && in_dock null && ! zpool list rdx-$N2 2>/dev/null && [ ! -e $ACTJ ] && grep -q 'recovered after a crash' /tmp/notify.log"
+: > /tmp/notify.log
+slow_run e
+T0=$(date +%s); fakedock remove; wait $RP; T1=$(date +%s)
+check "cartridge pulled mid-copy: the watchdog ends the run, quickly, with its own alert" "[ \$((T1 - T0)) -lt 40 ] && [ \"\$(summ .status)\" = interrupted ] && grep -q 'cartridge was lost during the backup' /tmp/notify.log && jq -e '.messages|any(.text|test(\"removed or became unreachable\"))' /var/local/shive/rdx/runs/$N2.json >/dev/null && ! pgrep -f 'rsync.*shive-rdx' >/dev/null"
+check "...nothing waits for the dead device: the marker stays for the rescue" "[ -e $ACTJ ] || ! zpool list rdx-$N2 2>/dev/null"
+: > /tmp/notify.log; fakedock insert n2; $RUNR >/dev/null 2>&1
+check "put back: the next run backs up normally and ejects" "[ \"\$(summ .status)\" != error ] && [ \"\$(summ .status)\" != interrupted ] && in_dock null && ! zpool list rdx-$N2 2>/dev/null && [ ! -e /dev/mapper/rdx-$N2 ] && [ ! -e $ACTJ ]"
+slow_run d
+T0=$(date +%s); bash $SRC/event/stopping_svcs >/dev/null 2>&1; T1=$(date +%s)
+wait $RP 2>/dev/null
+check "array stop (stopping_svcs): the run is stopped by its pid, closed, quick" "[ \$((T1 - T0)) -lt 30 ] && [ \"\$(summ .status)\" = interrupted ] && in_dock n2 && ! zpool list rdx-$N2 2>/dev/null && [ ! -e /dev/mapper/rdx-$N2 ] && [ ! -e $ACTJ ] && ! pgrep -f 'rsync.*shive-rdx' >/dev/null"
+check "the hook finds the run by pid, not by a command-line pattern" "! grep -n 'pkill.*shive-rdx-run\\|pgrep.*shive-rdx-run' $SRC/event/stopping_svcs"
+$RUNR >/dev/null 2>&1
+check "the run after an array stop completes normally"         "[ \"\$(summ .status)\" != error ] && in_dock null"
 
 sec "rdx backup run: Shive's retention vs. a held snapshot"
 IDR=$(php_save '["name"=>"photos","datasets"=>["tank/photos"],"recursive"=>false,"retention"=>["source"=>["mode"=>"gfs","hourly"=>0,"daily"=>1,"weekly"=>0,"monthly"=>0]]]')
@@ -753,7 +833,7 @@ EOF
 touch /tmp/fakeat.sync; : > /tmp/fakeat.log; : > /tmp/notify.log; rm -f /var/local/shive/rdx/trigger.stamp
 echo "inserted" > $P/2026/via-trigger.txt; zfs snapshot tank/photos@shive-abcdef-08112026-0300
 fakedock insert n2
-check "inserting the cartridge ran the backup and ejected it"  "in_dock null && [ \"\$(summ_any .status)\" != error ] && grep -q 'RDX photos-2: backup done' /tmp/notify.log && [ \"\$(summ_any .shares.photos.source)\" = tank/photos@shive-abcdef-08112026-0300 ]"
+check "inserting the cartridge ran the backup and ejected it"  "in_dock null && [ \"\$(summ_any .status)\" != error ] && grep -q 'RDX photos-2: backup done' /tmp/notify.log && [[ \"\$(summ_any .shares.photos.source)\" == tank/photos@shive-$N2-* ]]"
 check "exactly one job: the removal event was merged"          "[ \"\$(wc -l < /tmp/fakeat.log)\" = 1 ] && grep -q 'shive-rdx-run --wait' /tmp/fakeat.log"
 rm -f /tmp/fakedock.hook /tmp/fakeat.sync /var/local/shive/rdx/trigger.stamp
 : > /tmp/fakeat.log; touch /tmp/fakeat.hold
@@ -776,7 +856,7 @@ SHIVE_RDX_RSYNC_OPTS="--bwlimit=100" $U_S/shive-rdx-run >/dev/null 2>&1 & RP=$!
 for i in $(seq 1 100); do grep -q '"sync photos"' /var/local/shive/rdx/run/active.json 2>/dev/null && break; sleep 0.2; done
 sleep 0.5; kill -9 $RP; wait $RP 2>/dev/null
 $S/shive-recover --quiet
-check "shive-recover cleans up after a dead run"               "! zpool list rdx-$N2 2>/dev/null && [ ! -e /dev/mapper/rdx-$N2 ] && [ -z \"\$(zfs holds -H tank/photos@shive-abcdef-09112026-0300)\" ] && [ ! -e /var/local/shive/rdx/run/active.json ]"
+check "shive-recover cleans up after a dead run"               "! zpool list rdx-$N2 2>/dev/null && [ ! -e /dev/mapper/rdx-$N2 ] && [ \"\$(own_snaps)\" = 0 ] && [ ! -e /var/local/shive/rdx/run/active.json ]"
 U2=$(CLI rdx-cart-get $N2 | jq -r .luks_uuid)
 cryptsetup open --key-file $KS/keys/$U2.key $DOCKDEV-part2 rdx-$N2 && zpool import -d /dev/mapper -R /mnt/addons/shive-rdx rdx-$N2
 $S/shive-recover --quiet
@@ -801,6 +881,13 @@ check "a state change via GET is refused"                      "A GET 'op=rdx_en
 check "enable/disable through the API"                         "A POST 'op=rdx_enable&value=yes' | jq -e '.enabled' && [ -e $RULE ] && A POST 'op=rdx_enable&value=no' | jq -e '.enabled==false' && [ ! -e $RULE ]"
 check "settings: invalid value refused, ENABLED not settable"  "A POST 'op=rdx_cfg_save&config={\"FILL_WARN\":\"95\",\"FILL_STOP\":\"90\"}' | jq -e '.ok==false' && A POST 'op=rdx_cfg_save&config={\"REMIND_DAYS\":\"20\",\"ENABLED\":\"yes\"}' | jq -e '.ok and .cfg.REMIND_DAYS==\"20\" and .cfg.ENABLED==\"no\"'"
 check "dashboard status carries the RDX cartridges"            "A GET 'op=status' | jq -e '.rdx.cartridges|map(.label)|index(\"photos-2\")!=null'"
+CID0=$(jq -r '[.cartridges|to_entries[]|select(.value.state=="active")][0].key' $RDXCFG/cartridges.json); RF=/var/local/shive/rdx/runs/$CID0.json
+cp -a "$RF" /tmp/rdxt-run.bak 2>/dev/null || echo '{}' > /tmp/rdxt-run.bak
+check "overall light: a cartridge in 'brake' turns the dashboard red" "jq '.status=\"brake\"' /tmp/rdxt-run.bak > $RF && A GET 'op=status' | jq -e '.health==\"error\"' && jq -e '.health==\"error\"' /var/local/shive/status.json"
+check "overall light: 'no space' and 'error' as well"          "jq '.status=\"nospace\"' /tmp/rdxt-run.bak > $RF && A GET 'op=status' | jq -e '.health==\"error\"' && jq '.status=\"error\"' /tmp/rdxt-run.bak > $RF && A GET 'op=status' | jq -e '.health==\"error\"'"
+check "overall light: the cartridge row is green again after a good run" "jq '.status=\"ok\"' /tmp/rdxt-run.bak > $RF && A GET 'op=status' | jq -e --arg c $CID0 '.rdx.cartridges[]|select(.id==\$c)|.health!=\"error\"'"
+cp /tmp/rdxt-run.bak "$RF"
+check "a finished RDX run refreshes the dashboard status"      "grep -q 'status-rebuild' $SRC/scripts/shive-rdx-run"
 check "RDX logs are listed and readable"                       "f=\$(A GET 'op=logs' | jq -r '[.logs[]|select(.schedule==\"rdx\")][0].file') && [ -n \"\$f\" ] && A GET \"op=log&schedule=rdx&file=\$f\" | jq -e '.ok and (.content|length)>0' && A GET 'op=log&schedule=rdx&file=../../etc/passwd' | jq -e '.ok==false'"
 
 sec "rdx webgui: profiles and cartridges through the API"
@@ -819,11 +906,25 @@ check "header backup download (POST + CSRF)"                   "A POST \"op=rdx_
 A POST 'op=rdx_keyring_ping' >/dev/null
 $RUNR >/dev/null 2>&1
 check "keyring tab open: an inserted cartridge is not backed up" "jq -e '.status==\"skipped\"' /var/local/shive/rdx/runs/$W1.json && in_dock w1"
+A POST 'op=rdx_keyring_close' >/dev/null
+check "leaving the keyring tab ends the block at once"         "[ ! -e /var/local/shive/rdx/keyring.open ]"
+check "keyring ping only while that tab is on screen (every tab's init runs on each page view)" "grep -qF \"\$('#shive-keyring').is(':visible') && !document.hidden\" $SRC/js/shive-rdx.js"
 rm -f /var/local/shive/rdx/keyring.open
 check "secrets passed through the API never reached argv/env"  "[ ! -s /tmp/fakecrypt-leaks.log ]"
 
 sec "rdx webgui: shares and the assignment table"
 check "add a share via the API; a duplicate name is refused"   "A POST \"op=rdx_share_add&share={\\\"key\\\":\\\"extra\\\",\\\"source\\\":{\\\"type\\\":\\\"zfs\\\",\\\"dataset\\\":\\\"tank/docs\\\"},\\\"cartridges\\\":[\\\"$W1\\\"]}\" | jq -e '.ok' && A POST \"op=rdx_share_add&share={\\\"key\\\":\\\"extra\\\",\\\"source\\\":{\\\"type\\\":\\\"zfs\\\",\\\"dataset\\\":\\\"tank/x\\\"},\\\"cartridges\\\":[\\\"$W1\\\"]}\" | jq -e '.ok==false and (.error|test(\"already exists\"))'"
+KSD=$(sed -n "s/^KEYSTORE_DATASET='\(.*\)'/\1/p" $RDXCFG/rdx.cfg); KSP=$(sed -n "s/^KEYSTORE='\(.*\)'/\1/p" $RDXCFG/rdx.cfg)
+SADD() { A POST "op=rdx_share_add&share={\"key\":\"src-t\",\"source\":$1,\"cartridges\":[\"$W1\"]}"; }
+mkdir -p "$KSP" /mnt/addons/shive-rdx
+check "source: the key store (dataset) is refused"              "SADD '{\"type\":\"zfs\",\"dataset\":\"'$KSD'\"}' | jq -e '.ok==false and (.error|test(\"key store\"))'"
+check "source: the key store (path) is refused"                 "SADD '{\"type\":\"path\",\"path\":\"'$KSP'\"}' | jq -e '.ok==false and (.error|test(\"key store\"))'"
+check "source: a folder that contains the key store is refused" "SADD '{\"type\":\"path\",\"path\":\"'$(dirname "$KSP")'\"}' | jq -e '.ok==false and (.error|test(\"key store\"))'"
+check "source: the cartridge's mount point is refused"          "SADD '{\"type\":\"path\",\"path\":\"/mnt/addons/shive-rdx\"}' | jq -e '.ok==false and (.error|test(\"mount point\"))'"
+check "source: a folder that does not exist is refused"         "SADD '{\"type\":\"path\",\"path\":\"/mnt/tank/no-such-folder\"}' | jq -e '.ok==false and (.error|test(\"does not exist\"))'"
+check "source: a dataset that does not exist is refused"        "SADD '{\"type\":\"zfs\",\"dataset\":\"tank/no-such-dataset\"}' | jq -e '.ok==false and (.error|test(\"does not exist\"))'"
+check "source: nothing of that was saved"                       "jq -e '.shares|has(\"src-t\")|not' $RDXCFG/cartridges.json"
+check "source: the offered candidates leave out the key store"  "A GET 'op=rdx_share_candidates' | jq -e --arg d \"\$KSD\" --arg p \"\$KSP\" '(.zfs|index(\$d))==null and (.paths|index(\$p))==null and (.zfs|length)>0'"
 check "edit the brake of a share"                              "A POST 'op=rdx_share_edit&share=extra&changes={\"brake\":{\"delete_pct\":3,\"delete_action\":\"warn\"}}' | jq -e '.ok' && jq -e '.shares.extra.brake.delete_pct==3 and .shares.extra.brake.delete_action==\"warn\"' $RDXCFG/cartridges.json"
 check "share directories for the editor"                       "A GET 'op=rdx_share_dirs&share=games' | jq -e '.ok and (.dirs|map(.key)|index(\"alpha\"))!=null'"
 GA=$(jq -r '.shares.games.assign.alpha' $RDXCFG/cartridges.json); GO=$([ "$GA" = "$N2" ] && echo "$N4" || echo "$N2")

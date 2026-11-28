@@ -43,6 +43,60 @@ var Shive = (function () {
     var n = Math.round(s / 86400); return n === 1 ? t('1 day ago') : t('%d days ago', n);
   }
 
+  /* ---- progress of running jobs (include/progress.php, api op "progress"). Any element with
+     data-prog-for="sched:<schedule id>" or "rdx:<cartridge id>" is filled with the bars of the
+     matching jobs on every poll: every 3 s while something runs, every 15 s otherwise. When jobs
+     start or end, the subscribers (the tabs, the dashboard tile) reload themselves. */
+  function dur(s) {
+    s = Math.max(0, Math.round(s));
+    if (s < 60) return t('%d s', s);
+    if (s < 3600) return t('%d min', Math.round(s / 60));
+    return t('%d h %d min', Math.floor(s / 3600), Math.round((s % 3600) / 60));
+  }
+  function rdxPhase(p) {   // shive-rdx-run: precheck, open, "check <share>", "sync <share>[ pass <n>]", scrub
+    var m = /^sync (.+?)(?: pass (\d+))?$/.exec(p || '');
+    if (m) return m[2] ? t('copying %s, pass %d', m[1], m[2]) : t('copying %s', m[1]);
+    m = /^check (.+)$/.exec(p || '');
+    if (m) return t('checking %s', m[1]);
+    return t({ precheck: N('checking'), open: N('opening the cartridge'), scrub: N('scrubbing') }[p] || p);
+  }
+  function progHtml(j) {
+    var rdxShare = j.kind === 'rdx' && /^(sync|check) /.test(j.phase);   // the phase already names the share
+    var parts = [j.kind === 'rdx' ? rdxPhase(j.phase) : phaseLabel(j.phase)];
+    if (j.item && !rdxShare) parts.push(j.item);
+    if (j.step && j.step[1] > 1) parts.push(t('%d of %d', j.step[0], j.step[1]));
+    if (j.pct != null) parts.push(Math.floor(j.pct) + ' %');
+    if (j.done != null && j.total) parts.push(bytes(j.done) + ' / ' + bytes(j.total));
+    if (j.rate) parts.push(bytes(j.rate) + '/s');
+    if (j.eta != null && j.pct != null) parts.push(t('about %s left', dur(j.eta)));
+    var ind = j.pct == null;
+    return '<div class="shive-prog"><div class="shive-prog-bar' + (ind ? ' is-ind' : '') + '"><span' + (ind ? '' : ' style="width:' + Math.max(1, Math.min(100, j.pct)) + '%"') + '></span></div>' +
+      '<div class="shive-prog-text">' + esc(parts.join(' · ')) + '</div></div>';
+  }
+  var prog = {
+    jobs: [], subs: [], keys: null, timer: null,
+    watch: function (cb) { if (cb) prog.subs.push(cb); if (!prog.timer) prog.poll(); },
+    set: function (jobs) { prog.jobs = jobs || []; if (prog.keys === null) prog.keys = prog.sig(); prog.fill(); },
+    sig: function () { return prog.jobs.map(function (j) { return j.key; }).sort().join(','); },
+    poll: function () {
+      clearTimeout(prog.timer);
+      var next = function () { prog.timer = setTimeout(prog.poll, prog.jobs.length ? 3000 : 15000); };
+      if (document.hidden) return next();
+      get('progress').done(function (r) {
+        prog.jobs = r.jobs || [];
+        var sig = prog.sig(), changed = prog.keys !== null && sig !== prog.keys;
+        prog.keys = sig; prog.fill();
+        if (changed) prog.subs.forEach(function (cb) { cb(prog.jobs); });
+      }).always(next);
+    },
+    fill: function () {
+      $('[data-prog-for]').each(function () {
+        var k = $(this).attr('data-prog-for');
+        $(this).html(prog.jobs.filter(function (j) { return (j.kind === 'rdx' ? 'rdx:' : 'sched:') + j.id === k; }).map(progHtml).join(''));
+      });
+    }
+  };
+
   /* ---- layout primitives shared by every tab (css: shive-btn, shive-ico, shive-menu, shive-form,
      shive-tile …). `js` arguments are trusted handler code built from ids/indices, never free text. */
   function btn(label, js, icon, cls) { return '<a class="shive-btn' + (cls ? ' ' + cls : '') + '" onclick="' + js + '">' + (icon ? '<i class="fa fa-' + icon + '"></i> ' : '') + esc(label) + '</a>'; }
@@ -97,6 +151,16 @@ var Shive = (function () {
     return w;
   }
   function errOf(x, fallback) { return (x && x.responseJSON && x.responseJSON.error) || fallback || t('request failed (HTTP %s)', x ? x.status : '?'); }
+  // Tab titles come from Unraid (its _() reads <pack>/shive.txt, written by shive_titles_sync()). That
+  // file can be missing at the moment the nav is rendered (first view after a boot, a language pack
+  // update), so the labels are also translated here, from the same catalog. No-op once translated.
+  var TABS = [N('Schedules'), N('Containers'), N('Snapshots & Restore'), N('History & Logs'), N('RDX'), N('Keyring'), N('Options')];
+  $(function () {
+    $('.tabs [role="tab"]').find('*').addBack().contents().filter(function () { return this.nodeType === 3; }).each(function () {
+      var k = $.trim(this.nodeValue);
+      if (TABS.indexOf(k) >= 0 && I18N[k]) this.nodeValue = this.nodeValue.replace(k, I18N[k]);
+    });
+  });
   var datasets = [], pools = [], schedules = [];
 
   function loadInventory() {
@@ -105,7 +169,7 @@ var Shive = (function () {
 
   /* ------------------------------------------------------------ schedules */
   var sched = {
-    init: function () { loadInventory().then(function () { sched.fillSelects(); sched.load(); }); },
+    init: function () { loadInventory().then(function () { sched.fillSelects(); sched.load(); }); prog.watch(function () { if ($('#sched-editor:visible').length === 0) sched.load(); }); },
     fillSelects: function () {
       var opts = datasets.map(function (d) { return '<option value="' + esc(d.name) + '">' + esc(d.name) + (d.encrypted ? ' 🔒' : '') + '</option>'; }).join('');
       $('#f-local-ds-list').html(opts);
@@ -135,7 +199,8 @@ var Shive = (function () {
             return '<div class="shive-tile' + (cls ? ' is-' + cls : '') + '">' +
               '<div class="shive-tile-head"><span><b>' + esc(s.name) + '</b> <span class="shive-mono shive-hint">#' + id + '</span></span>' +
                 '<span>' + (s.enabled ? (stt === 'never' ? '<span class="shive-badge idle">' + esc(t('never run')) + '</span>' : badge(stt)) : badge('disabled')) + '</span></div>' +
-              '<div class="shive-tile-row"><span class="shive-hint">' + esc(t('Last run')) + '</span><span>' + (x.running ? esc(phaseLabel(x.running.phase)) : l ? esc(fmtIso(l.finished)) : esc(t('never'))) + '</span></div>' +
+              '<div data-prog-for="sched:' + id + '"></div>' +
+              '<div class="shive-tile-row"><span class="shive-hint">' + esc(t('Last run')) + '</span><span>' + (l ? esc(fmtIso(l.finished)) : esc(t('never'))) + '</span></div>' +
               '<div class="shive-tile-row"><span class="shive-hint">' + esc(t('When')) + '</span><span>' + esc(t(FREQ[s.frequency] || s.frequency)) + ' · <span class="shive-mono">' + esc(s.cron_expr) + '</span></span></div>' +
               '<div class="shive-tile-row"><span class="shive-hint">' + esc(t('Datasets')) + '</span><span>' + ds + '</span></div>' +
               '<div class="shive-tile-row"><span class="shive-hint">' + esc(t('Containers')) + '</span><span>' + (s.docker_aware ? esc(t('stopped for the snapshot')) : '<span class="shive-hint">' + esc(t('not touched')) + '</span>') + '</span></div>' +
@@ -145,6 +210,7 @@ var Shive = (function () {
               '<div class="shive-tile-foot">' + btn(t('Run'), 'Shive.sched.run(\'' + id + '\',0)', 'play') + btn(t('Edit'), 'Shive.sched.edit(\'' + id + '\')', 'pencil') +
                 menu([[t('Dry run'), 'Shive.sched.run(\'' + id + '\',1)'], [t('Prune preview'), 'Shive.sched.prunePreview(\'' + id + '\')'], [t('Delete…'), 'Shive.sched.del(\'' + id + '\')']]) + '</div></div>';
           }).join(''));
+          prog.fill();
         });
       });
     },
@@ -685,7 +751,7 @@ var Shive = (function () {
           var tr = function (k, v) { return '<div class="shive-tile-row"><span class="shive-hint">' + esc(k) + '</span><span>' + v + '</span></div>'; };
           h += '<div class="shive-tile' + (cls ? ' is-' + cls : '') + '"><div class="shive-tile-head"><span><b>' + esc(x.name || id) + '</b> <span class="shive-mono shive-hint">#' + esc(id) + '</span></span>' +
             (stt === 'never' ? '<span class="shive-badge idle">' + esc(t('never run')) + '</span>' : badge(stt)) + '</div>';
-          if (x.running) h += tr(t('Now'), esc(phaseLabel(x.running.phase)));
+          if (x.running) h += tr(t('Now'), esc(phaseLabel(x.running.phase))) + '<div data-prog-for="sched:' + esc(id) + '"></div>';
           if (l) {
             h += tr(t('Finished'), esc(fmtIso(l.finished))) + tr(t('Snapshot'), '<span class="shive-mono">' + esc(l.snapshot || '–') + '</span>');
             $.each(l.sends || {}, function (k, v) { h += tr(t({ local: N('Local copy'), remote: N('Remote copy') }[k] || k), esc(t(v.status)) + (v.finished ? ' <span class="shive-hint">' + esc(fmtIso(v.finished)) + '</span>' : v.reason ? ' <span class="shive-hint">(' + esc(v.reason) + ')</span>' : '')); });
@@ -698,6 +764,7 @@ var Shive = (function () {
           h += '</div>';
         });
         $('#log-history').html(h || '<p class="shive-hint">' + esc(t('No runs yet.')) + '</p>');
+        prog.fill();
       });
       get('logs').done(function (r) {
         $('#log-select').html(r.logs.map(function (l) { return '<option value="' + esc(l.schedule) + '|' + esc(l.file) + '">' + esc(l.label || l.schedule) + ' – ' + esc(l.file) + ' (' + bytes(l.size) + ')</option>'; }).join('') || '<option>' + esc(t('no logs')) + '</option>');
@@ -723,7 +790,7 @@ var Shive = (function () {
   };
 
   // shared with js/shive-rdx.js (the RDX and Keyring tabs), so the helpers exist once
-  var util = { esc: esc, t: t, N: N, get: get, post: post, toast: toast, confirm: confirm, fmtTs: fmtTs, bytes: bytes, badge: badge, ago: ago, phaseLabel: phaseLabel,
+  var util = { esc: esc, t: t, N: N, get: get, post: post, toast: toast, confirm: confirm, fmtTs: fmtTs, bytes: bytes, badge: badge, ago: ago, phaseLabel: phaseLabel, rdxPhase: rdxPhase, dur: dur,
                btn: btn, ico: ico, menu: menu, menuToggle: menuToggle, row: row, form: form, actions: actions, choice: choice, dialog: dialog, errOf: errOf };
-  return { sched: sched, ctr: ctr, br: br, log: log, cfg: cfg, util: util };
+  return { sched: sched, ctr: ctr, br: br, log: log, cfg: cfg, util: util, prog: prog };
 })();

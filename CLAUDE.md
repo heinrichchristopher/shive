@@ -68,10 +68,13 @@ All shipped code lives under `src/usr/local/emhttp/plugins/shive/` (mirrors the 
   mentions Docker.
 - **PHP (`include/`)**: `config.php` (schedules, validation, cron generation, status), `zfs.php`,
   `docker.php` (container → dataset discovery via `docker inspect` + `findmnt`), `retention.php`
-  (pure keep/destroy function). Shell scripts reach PHP logic only through `cli.php <command>`;
+  (pure keep/destroy function), `rdx.php` (RDX model), `progress.php` (read-only progress of
+  running jobs). Shell scripts reach PHP logic only through `cli.php <command>`;
   the GUI reaches it through `api.php` (GET = read, POST = state-changing, CSRF-checked).
-- **GUI**: each `Shive*.page` tab is a separate full page load and must `require` `include/head.php`
-  (assets, CSRF token, `shive-recover` safety net). `js/shive.js` holds all tab logic;
+- **GUI**: each `Shive*.page` must `require` `include/head.php` (assets, CSRF token,
+  `shive-recover` safety net). Unraid 7.4 renders **all tabs of the group in one page view** (the
+  others are only hidden), so every tab's init script runs whenever any Shive tab is open: code
+  that means "this tab is open" must check `:visible` (see the keyring ping). `js/shive.js` holds all tab logic;
   `ShiveDashboard.page` + `shive-tile.*` is the dashboard tile.
 - **Events (`event/`)**: Unraid array lifecycle hooks - `docker_started` runs recover + catch-up,
   `stopping_svcs` SIGTERMs running jobs so the trap restarts containers before Docker stops.

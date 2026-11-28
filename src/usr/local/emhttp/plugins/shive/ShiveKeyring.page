@@ -3,8 +3,7 @@ Title="Keyring"
 Tabs="true"
 Markdown="false"
 ---
-<?php require_once '/usr/local/emhttp/plugins/shive/include/head.php';
-$rdxJsV = @filemtime('/usr/local/emhttp/plugins/shive/js/shive-rdx.js') ?: time(); ?>
+<?php require_once '/usr/local/emhttp/plugins/shive/include/head.php'; ?>
 <div class="shive" id="shive-keyring">
   <p class="shive-hint"><i class="fa fa-info-circle"></i> <?=shive_t('While this tab is open, an inserted cartridge is not backed up, so you can work on its keys. Passphrases are never stored on this server and are shown only once, when they are created.')?></p>
   <div id="kr-store" class="shive-section"><?=shive_t('loading…')?></div>
@@ -15,5 +14,5 @@ $rdxJsV = @filemtime('/usr/local/emhttp/plugins/shive/js/shive-rdx.js') ?: time(
     <div id="kr-cart-panel"></div>
     <table class="shive-table shive-compact"><thead><tr><th><?=shive_t('Cartridge')?></th><th><?=shive_t('Key file')?></th><th><?=shive_t('Passphrase')?></th><th><?=shive_t('Header backup')?></th><th><?=shive_t('Notes')?></th><th></th></tr></thead><tbody id="kr-carts"></tbody></table></div>
 </div>
-<script src="/plugins/shive/js/shive-rdx.js?v=<?=$rdxJsV?>"></script>
+<script src="<?=shive_asset('js/shive-rdx.js')?>"></script>
 <script>$(function(){ ShiveRDX.kr.init(); });</script>

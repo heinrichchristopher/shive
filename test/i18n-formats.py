@@ -39,14 +39,35 @@ def fmt(x):
     return x
 pat=re.compile(r'\b(die|add_error|add_warning|msg (?:error|warning|stop|info)|notify (?:normal|warning|alert))\s+(?=")')
 res={}
-for f in sys.argv[1:]:
+def php_fmt(x):
+    x=x.replace("\\'","'").replace('\\"','"')
+    return re.sub(r'\{\$[^}]*\}|\$[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])*','%s',x)
+def php_messages(f):
+    # PHP: the strings of validation errors, API failures and thrown errors (the GUI shows them)
+    q=r"(?:\$e\[\]\s*=|\$err\[\]\s*=|return|fail\(|\$warn\[\]\s*=|\$warnings\[\]\s*=|\$errors\[\]\s*=|throw new \w+\(|'error'\s*=>|'hint'\s*=>|'msg'\s*=>)\s*"
     for n,line in enumerate(open(f),1):
-        for m in pat.finditer(line):
-            i=m.end(); k=0
-            while i<len(line) and line[i]=='"' and k<2:
-                c,i=dq_string(line,i); k+=1
-                F=fmt(c)
-                if re.search(r'[A-Za-z]{3}',F) and F.strip()!='%s': res.setdefault(F,f"{f.split('/')[-1]}:{n}")
-                while i<len(line) and line[i]==' ': i+=1
-                if not m.group(1).startswith('notify'): break
+        for rx in (q+r"'((?:[^'\\]|\\.)*)'", q+r'"((?:[^"\\]|\\.)*)"'):
+            for m in re.finditer(rx,line):
+                rest=line[m.end():].strip()
+                if rest=='' or rest.startswith('.'): continue   # continued by concatenation: not a whole message
+                yield n,php_fmt(m.group(1))
+echo_dq=re.compile(r'\b(?:echo|printf)\s+(?:-n\s+)?(?=")')
+echo_sq=re.compile(r"\b(?:echo|printf)\s+(?:-n\s+)?'((?:[^'\\]|\\.)*)'([^;|]*)")
+for f in sys.argv[1:]:
+    if f.endswith('.php'):
+        if f.endswith('/i18n.php'): continue   # the translator itself
+        for n,F in php_messages(f):
+            if re.search(r'[A-Za-z]{3,}\s+[A-Za-z]{2,}',F) and not F.lstrip().startswith(('#','<','/')) and F.strip()!='%s': res.setdefault(F,f"{f.split('/')[-1]}:{n}")
+        continue
+    for n,line in enumerate(open(f),1):
+        # "echo '...' >&2" - how the scripts report to the GUI where die/msg do not apply
+        for m in echo_dq.finditer(line):
+            c,i=dq_string(line,m.end())
+            if '>&2' not in re.split(r'[;|]',line[i:])[0]: continue
+            F=fmt(c)
+            if re.search(r'[A-Za-z]{3}\s+[A-Za-z]{2,}',F) and F.strip()!='%s': res.setdefault(F,f"{f.split('/')[-1]}:{n}")
+        for m in echo_sq.finditer(line):
+            if '>&2' not in m.group(2): continue
+            F=fmt(re.sub(r'\$\{[^}]*\}|\$\([^)]*\)|\$[A-Za-z_][A-Za-z0-9_]*','\x00',m.group(1)))
+            if re.search(r'[A-Za-z]{3}\s+[A-Za-z]{2,}',F) and F.strip()!='%s': res.setdefault(F,f"{f.split('/')[-1]}:{n}")
 for F,w in res.items(): print(f"{w}\t{F}")

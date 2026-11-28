@@ -243,9 +243,17 @@ elif cmd == 'send':
                 snaps = {sn: d['snaps'][sn]}
                 stream['bm_guid'] = d.get('bmguids', {}).get(stream['base'])
             stream['datasets'][n] = {'props': d['props'], 'snaps': snaps, 'guids': {k: d.get('guids', {}).get(k) for k in snaps}}
+    # combined short flags as zfs takes them (-nvP, -vP)
+    for k in list(f):
+        if f[k] is True and len(k) > 2: f.update({'-' + c: True for c in k[1:]})
     if '-n' in f:
         print('size\t' + str(sum(len(v['snaps'])*1000 for v in stream['datasets'].values())))
     else:
+        if '-v' in f and '-P' in f:   # what -vP reports on stderr: one line per snapshot, the total, then progress
+            for n, d in stream['datasets'].items():
+                for sn2 in d['snaps']: print(f"full\t{n}@{sn2}\t1000", file=sys.stderr)
+            print('size\t' + str(sum(len(v['snaps'])*1000 for v in stream['datasets'].values())), file=sys.stderr)
+            print(f"00:00:01\t500\t{stream.get('root','?')}@{stream.get('snap','?')}", file=sys.stderr)
         print(json.dumps(stream))
 elif cmd == 'receive':
     f, rest = flags(a[1:], ['-o','-x'])
