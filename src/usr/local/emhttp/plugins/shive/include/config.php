@@ -15,6 +15,15 @@ const SHIVE_CFG_DEFAULTS = [
 
 /* Unraid's session CSRF token from var.ini. RAW scanner: PHP 8.3's default INI scanner
    rejects some var.ini values and then returns false for the whole file. */
+/* URL of a shipped asset with a cache-buster that changes when the file does. NOT the mtime: the
+   package is built reproducibly with every mtime zeroed, so ?v=<mtime> was always ?v=0 and (with
+   Last-Modified 1970) browsers kept the old js/css across updates - the dashboard tile kept running
+   the previous version's script. The content hash is stable per build and different per change. */
+function shive_asset(string $rel): string {
+  $f = dirname(__DIR__) . '/' . $rel;
+  return '/plugins/shive/' . $rel . '?v=' . (is_file($f) ? substr(md5_file($f), 0, 10) : '0');
+}
+
 function shive_csrf_token(): string {
   $v = @parse_ini_file('/var/local/emhttp/var.ini', false, INI_SCANNER_RAW) ?: [];
   return trim((string)($v['csrf_token'] ?? ''), "\"' ");
@@ -449,7 +458,7 @@ function shive_status_rebuild(): array {
   foreach (shive_schedules() as $s) {
     $run = shive_running($s['id']); $last = shive_last_status($s['id']);
     $h = 'ok'; $msgs = [];
-    if ($run) { $h = 'ok'; $msgs[] = 'running (' . $run['phase'] . ')'; }
+    if ($run) { $h = 'ok'; }   // what it is doing: the running field and the progress bar
     elseif (!$last) { $h = $s['enabled'] ? 'warning' : 'ok'; $msgs[] = 'never ran'; }
     else {
       if (($last['status'] ?? '') === 'failed' || ($last['status'] ?? '') === 'crashed') $h = 'error';
@@ -479,6 +488,10 @@ function shive_status_rebuild(): array {
       'remote_target' => $s['remote_target']['enabled'] ? $s['remote_target']['host'] . ':' . $s['remote_target']['dataset'] : null,
     ];
   }
+  // a cartridge whose last run ended in error / brake / no space turns the overall light red as well
+  // (rdx.php is loaded by cli.php and api.php, the two callers)
+  if (function_exists('rdx_tile') && ($rt = rdx_tile()))
+    foreach ($rt['cartridges'] as $c) if ($c['health'] === 'error') $health = 'error';
   $st = ['health' => $health, 'updated' => date('c'), 'schedules' => $items];
   shive_atomic_write(SHIVE_VAR . '/status.json', json_encode($st, JSON_UNESCAPED_SLASHES));
   return $st;

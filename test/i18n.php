@@ -45,6 +45,13 @@ if ($cmd === 'missing') { $n = 0; foreach ($keys as $k => $f) if (!isset($CAT[$k
 function load_i18n(string $SRC, array $CAT): void {
   require_once "$SRC/include/i18n.php";
 }
+// a text that has a catalog entry counts as translated even where German and English are the same word
+function known(string $l): bool {
+  global $CAT;
+  if (isset($CAT[$l])) return true;
+  foreach (shive_patterns() as $p) if (preg_match($p['re'], $l)) return true;
+  return false;
+}
 if ($cmd === 'formats') {   // F: "<where>\t<format>" lines (test/i18n-formats.py) - list formats without German
   define('SHIVE_LANG_FORCE', 'de');
   load_i18n($SRC, $CAT);
@@ -52,7 +59,7 @@ if ($cmd === 'formats') {   // F: "<where>\t<format>" lines (test/i18n-formats.p
   foreach (file($argv[2], FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) as $l) {
     [$where, $fmt] = explode("\t", $l, 2) + [1 => ''];
     $sample = str_replace(['%s', '%d'], ['Qz', '7'], $fmt);
-    if (shive_tr($sample) === $sample) { echo "$where\t$fmt\n"; $n++; }
+    if (shive_tr($sample) === $sample && !known($sample)) { echo "$where\t$fmt\n"; $n++; }
   }
   exit($n ? 1 : 0);
 }
@@ -61,7 +68,7 @@ if ($cmd === 'corpus') {
   load_i18n($SRC, $CAT);
   $n = 0;
   foreach (file($argv[2], FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) as $l)
-    if (shive_tr($l) === $l) { echo "$l\n"; $n++; }
+    if (shive_tr($l) === $l && !known($l)) { echo "$l\n"; $n++; }
   exit($n ? 1 : 0);
 }
 

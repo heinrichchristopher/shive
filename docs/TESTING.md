@@ -196,8 +196,10 @@ With a blank test cartridge, RDX enabled and a test share. Items 1-5 were done o
    drive; the button works again afterwards.
 5. Take a cartridge out by hand while no run is active: a `change` event with `DISK_MEDIA_CHANGE=1`
    appears, a run starts, finds no medium and ends quietly (no notification).
-6. **Open:** stop the array during a backup: the run stops, the cartridge stays in, closed
-   (`ls /dev/mapper` shows no `rdx-*`), and an alert says it was interrupted.
+6. Stop the array during a backup (simulated in the VM by running `event/stopping_svcs` in the
+   middle of a throttled run - 1 s, see Part C): the run stops, the cartridge stays in, closed
+   (`ls /dev/mapper` shows no `rdx-*`), and an alert says it was interrupted. **Still open on the
+   production server:** the real array stop.
 7. **Open:** with Unassigned Devices installed, inserting must not mount anything and must not hold
    the device.
 
@@ -261,6 +263,39 @@ Hardware checklist items 1-5 (B3):
   stayed closed in the drive with an alert; the button ejected it afterwards (lock released), and
   that removal ended as a quiet idle run. (Item 4.)
 - Throughput: 128 MB/s write through rsync + ZFS + LUKS (~2.1 h for 965 GB), scrub 132 MB/s.
+
+### RDX build 2026.11.28b in the VM (2026-11-28)
+
+Virtual cartridges (qcow2 attached as USB disks, `virsh attach-device` / `detach-device`), ZFS pools
+`tank` and `vault` (key store), array state simulated (no licence).
+- **Fresh snapshot per run:** insert → run → `tank/photos@shive-<cartridge id>-…` read and removed again,
+  ejected, light green. A stale own snapshot (hold `shive-rdx-<id>`) was swept at the next run.
+- **Docker-aware schedule** on `tank/docs`: before its first run → error "has no snapshot yet", nothing
+  backed up, cartridge stays, dashboard light red; after the schedule ran → its snapshot read (age 4 s),
+  no hold left. The share form shows the matching hint in German; the share list names the mode.
+- **Array stop (F13):** `event/stopping_svcs` during a 600 MB throttled run: 3 rsync processes in one
+  process group, hook done in 1 s, pool exported, mapping closed, own snapshot removed, marker gone.
+- **Pulled cartridge (F10):** `virsh detach-device` mid-copy: pool SUSPENDED, rsync in D state, the run
+  ended within ~6 s (watchdog), German alert; the marker stayed. Re-inserting: the run found the
+  marker, `dmsetup remove --force`, reopened the mapping, `zpool clear` (the stuck rsync woke up and
+  died), export, close - then the interrupted backup ran to the end (2.1 GB), ejected. Content
+  identical to the source (`diff -r`), scrub 0 errors, previous snapshot present.
+- Source checks via the API: key store (dataset and `/mnt/vault`), a missing folder and the
+  cartridge mount point are refused, in German; candidates leave the key store out.
+- Not simulable here: a run that does not exit after the cartridge vanished ("no longer reacts"
+  alert); the real array stop; a real Docker container quiesce.
+
+### Build 2026.11.28c in the VM (2026-11-28)
+
+- **Progress:** a 3 GB local send reported 0 % → 53 % → done with bytes, rate and step; an RDX copy
+  throttled to 4-6 MB/s showed share 1 of 2, 16 → 76 %, MB/s and time left, matching the rsync
+  output. Screenshots of the tile, the Schedules and the RDX tab checked (German).
+- **RDX snapshot carried along:** schedule "Photos hourly" with a local target sent while an RDX run
+  held `tank/photos@shive-<cartridge>-…` inside the `-I` range: the snapshot arrived on the target and
+  was removed by `shive-send` in the same run ("an RDX snapshot the stream carried along").
+- **No JavaScript errors** (headless Chromium console) on every tab, with the schedule editor, the
+  prune preview, the setup wizard, the share form and the assignment table opened.
+- Insert → backup → eject still automatic; dashboard light green afterwards, no job left over.
 
 ### Still open
 

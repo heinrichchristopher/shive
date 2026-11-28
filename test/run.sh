@@ -388,6 +388,23 @@ zfs destroy -r pin/bl >/dev/null 2>&1; zfs destroy -r minikeg/bl >/dev/null 2>&1
 php -r "require '$SRC/include/config.php'; shive_schedule_delete('$IDB');" >/dev/null 2>&1
 : > /tmp/notify.log
 
+sec "progress of running jobs (include/progress.php)"
+check "a finished run leaves no progress file behind"       "[ ! -e /var/local/shive/progress/$ID.send ]"
+check "idle: the API reports no jobs"                       "A GET 'op=progress' | jq -e '.ok and .jobs==[]'"
+IDG=$(php_save '["name"=>"Progress","datasets"=>["pin/pg"],"recursive"=>false,"local_target"=>["enabled"=>true,"dataset"=>"minikeg/pg"]]')
+zfs create pin/pg; zfs create minikeg/pg; zfs snapshot pin/pg@shive-$IDG-03010001-0001
+SHIVE_PROGRESS=/tmp/prog.send SHIVE_PROGRESS_STEP=2/3 $S/shive-send --sched $IDG --from "pin/pg@shive-$IDG-03010001-0001" --to local:minikeg/pg/pg > /tmp/pg.log 2>&1
+check "shive-send with SHIVE_PROGRESS: #start line + zfs send -vP report, send still ok" "head -1 /tmp/prog.send | grep -P '^#start\t[0-9]+\t[0-9]+\tpin/pg\t2/3\$' >/dev/null && grep -P '^size\t' /tmp/prog.send >/dev/null && ! grep -q FATAL /tmp/pg.log && zfs list minikeg/pg/pg@shive-$IDG-03010001-0001 >/dev/null"
+check "...the report lines stay out of the log, errors would not" "! grep -P '^(full|size)\t' /tmp/pg.log >/dev/null"
+php -r "require '$SRC/include/config.php'; shive_schedule_delete('$IDG');" >/dev/null 2>&1; zfs destroy -r pin/pg; zfs destroy -r minikeg/pg
+NOW=$(date +%s)
+printf '#start\t%s\t3000\ttank/x\t2/3\nincremental\t@a\ttank/x@b\t1000\nincremental\t@b\ttank/x@c\t2000\nsize\t3000\n00:00:04\t200\ttank/x@b\n00:00:05\t500\ttank/x@c\n' $((NOW - 10)) > /tmp/p1.send
+PJ() { php -r 'require "'$SRC'/include/progress.php"; echo json_encode(shive_progress_finish('"$1"'));'; }
+check "zfs send report: done = earlier snapshots + current bytes, pct, step, rate, eta" "PJ 'shive_progress_send(\"/tmp/p1.send\")' | jq -e '.done==1500 and .total==3000 and .pct==50 and .step==[2,3] and .item==\"tank/x\" and .rate>=130 and .rate<=170 and .eta>=8 and .eta<=12'"
+printf 'x\r   1,000,000  10%%    1.00MB/s    0:00:09 (xfr#1, to-chk=1/2)\r      2000000B  20%%  1000000B/s    0:00:08  ' > /tmp/p1.sync
+check "rsync progress2: the latest bytes against the dry run's total" "PJ 'shive_progress_rsync(\"/tmp/p1.sync\", 4000000, '$((NOW - 4))')' | jq -e '.done==2000000 and .pct==50 and .rate>=400000 and .eta>=3 and .eta<=6'"
+check "rsync progress2 without a total: rsync's own percentage" "PJ 'shive_progress_rsync(\"/tmp/p1.sync\", 0, 0)' | jq -e '.pct==20 and .eta==null'"
+
 sec "excluded dataset also excludes its container from stop/resume (field question 2026-09-24)"
 zfs create pin/appdata/excltest >/dev/null 2>&1; echo x > /mnt/pin/appdata/excltest/x 2>/dev/null || true
 mkdir -p /mnt/user/appdata; ln -sfn /mnt/pin/appdata/excltest /mnt/user/appdata/excltest 2>/dev/null

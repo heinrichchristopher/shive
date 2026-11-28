@@ -3,3 +3,9 @@
 .shive-health-ok{color:var(--green-500,#5cb85c)}.shive-health-warning{color:var(--orange-500,#f0ad4e)}.shive-health-error{color:var(--red-500,#d9534f)}
 #shive-tile-body .shive-row{display:flex;justify-content:space-between;gap:.5rem;padding:.15rem 0;border-bottom:1px dotted var(--gray-300,#ccc)}
 #shive-tile-body .shive-row:last-child{border:0}#shive-tile-body .shive-meta{opacity:.75;font-size:.9em}
+#shive-tile-body .shive-prog{padding:.1rem 0 .3rem 1.3rem}
+#shive-tile-body .shive-prog-bar{height:.35rem;border-radius:999px;background:var(--gray-300,rgba(128,128,128,.25));overflow:hidden}
+#shive-tile-body .shive-prog-bar>span{display:block;height:100%;border-radius:999px;background:var(--blue-500,#2f80ed);transition:width .9s ease}
+#shive-tile-body .shive-prog-bar.is-ind>span{width:30%;animation:shive-tile-ind 1.6s ease-in-out infinite}
+@keyframes shive-tile-ind{0%{margin-left:-30%}100%{margin-left:100%}}
+#shive-tile-body .shive-prog-text{font-size:.82em;opacity:.75;margin-top:.1rem}

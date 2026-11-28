@@ -53,19 +53,29 @@ run_cmd() {
 }
 
 # ---- notifications ---------------------------------------------------------
-# notify <normal|warning|alert> <subject> <description> [event]
+# notify <normal|warning|alert> <subject> <description> [event] [message]
 # Notifications are read by people: translated when German is active (include/i18n.php decides);
-# everything logged stays English.
+# everything logged stays English. The description is one fact per line; Unraid shows it as HTML,
+# where a plain newline is just a space - so lines are joined with <br> (its own notifications do
+# the same; in e-mail <br> becomes ". "), and the text is HTML-escaped first (names, "<live>").
+# The optional message is the long form (detail view, e-mail body): lines joined with a literal \n.
 shive_tr() {
   [ "${SHIVE_LANG:=$($SHIVE_CLI lang 2>/dev/null || echo en)}" = de ] || { printf '%s' "$1"; return 0; }
   printf '%s' "$1" | $SHIVE_CLI tr 2>/dev/null || printf '%s' "$1"
 }
+html_lines() {   # <text> <joiner>: escape &, <, > and join the lines
+  printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' | sed -e ':a' -e 'N' -e '$!ba' -e "s/\n/$2/g"
+}
 notify() {
-  local level="$1" subject="$2" desc="$3" event="${4:-Shive}"
+  local level="$1" subject="$2" desc="$3" event="${4:-Shive}" msg="${5:-}" args
   [ -x "$NOTIFY" ] || { log "notify unavailable: $subject - $desc"; return 0; }
-  [ -z "${SHIVE_TEST_CORPUS:-}" ] || printf 'NOTIFY: %s\nNOTIFY: %s\n' "$subject" "$desc" >> "$SHIVE_TEST_CORPUS"
+  if [ -n "${SHIVE_TEST_CORPUS:-}" ]; then   # test/run.sh only: every notification text, one line each
+    printf '%s\n' "$subject" "$desc" "$msg" | sed -e '/^$/d' -e 's/^/NOTIFY: /' >> "$SHIVE_TEST_CORPUS"
+  fi
   subject=$(shive_tr "$subject"); desc=$(shive_tr "$desc")
-  "$NOTIFY" -e "$event" -s "$subject" -d "$desc" -i "$level" -l "/Settings/Shive" >/dev/null 2>&1 || true
+  args=(-e "$event" -s "$subject" -d "$(html_lines "$desc" '<br>')" -i "$level" -l "/Settings/Shive")
+  [ -z "$msg" ] || args+=(-m "$(html_lines "$(shive_tr "$msg")" '\\n')")
+  "$NOTIFY" "${args[@]}" >/dev/null 2>&1 || true
 }
 
 # ---- schedule config -------------------------------------------------------

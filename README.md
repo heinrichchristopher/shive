@@ -16,7 +16,8 @@ https://raw.githubusercontent.com/heinrichchristopher/shive/main/shive.plg
 Shive takes scheduled ZFS snapshots of any dataset, prunes them by age or GFS policy, optionally
 quiesces the Docker containers whose bind-mounts live on the snapshotted datasets, replicates to a
 second local pool and/or an SSH host, and lets you browse and restore files, folders or whole
-datasets from the WebGUI.
+datasets from the WebGUI. Its RDX module adds an offline copy: encrypted removable cartridges
+that are backed up when you insert them and then go back into the cupboard.
 
 **Development.** Built in close collaboration with Claude (Anthropic). Architecture decisions,
 all testing on real hardware (a live Unraid 7.3.2 box with real ZFS pools and Docker containers),
@@ -36,7 +37,9 @@ extensive regression suite against a stateful simulator, and went through six de
   - [Replication](#replication)
   - [Retention](#retention)
   - [Snapshot browser and restore](#snapshot-browser-and-restore)
-  - [Dashboard tile and notifications](#dashboard-tile-and-notifications)
+  - [RDX cartridges (offline backup)](#rdx-cartridges-offline-backup)
+  - [Dashboard tile, progress and notifications](#dashboard-tile-progress-and-notifications)
+  - [Language](#language)
 - [How a run works](#how-a-run-works)
 - [Safety nets](#safety-nets)
 - [Command line](#command-line)
@@ -284,11 +287,42 @@ Before any destructive restore, Shive automatically takes a `shive-prerestore-*`
 target dataset has linked containers, they're stopped and restarted around it - regardless of
 whether the schedule itself has Docker awareness enabled.
 
-### Dashboard tile and notifications
+### RDX cartridges (offline backup)
+
+Insert a cartridge, Shive backs it up, ejects it, and the cartridge goes back into the cupboard -
+out of reach of ransomware, a broken pool or a mistake that already reached every online copy.
+
+- **Encrypted**: LUKS2 with a ZFS pool on every cartridge. The automatic backups use a key file kept
+  in a key store on an encrypted pool; an 8-word passphrase per profile, shown once and never
+  stored on the server, opens every cartridge without the server - `RECOVERY.txt` on each cartridge
+  explains how on any Linux live system.
+- **Which state**: a fresh snapshot taken when the cartridge is inserted, or - for datasets of a
+  Docker-aware schedule - that schedule's newest snapshot, taken with the containers stopped.
+  Folders without ZFS are copied live, in passes. The share form says which applies.
+- **Brake and space**: a dry run first; mass deletions or changes stop the share (release once if
+  intended), a space forecast stops before a cartridge is overfull. On the cartridge the current
+  state and one predecessor are kept as snapshots.
+- **Never formats on its own**: a cartridge is set up only in the wizard, on the registered dock,
+  after typing its label. Only a fully successful run ejects; otherwise the cartridge stays in the
+  drive, closed, with an alert.
+- **Robust**: an array stop, a pulled cartridge or a crash in the middle of a backup are cleaned up
+  (watchdog, marker, rescue on the next insertion); shares can be spread over a set of cartridges;
+  reminders for cartridges that were not inserted for a while.
+
+Setup, the run in detail, restore and settings: [docs/RDX.md](docs/RDX.md).
+
+### Dashboard tile, progress and notifications
 
 The tile on the main dashboard shows, per schedule, status, the time of the last run, the state of
-each send target, and an overall traffic light (OK / warning / error). It refreshes every
-30 seconds without a page reload.
+each send target, one line per RDX cartridge, and an overall traffic light (OK / warning / error)
+that also turns red when a cartridge's last backup failed, was braked or ran out of space. It
+refreshes every 30 seconds without a page reload.
+
+**Progress.** A running job shows a bar - on the dashboard tile, on its card in the Schedules and
+RDX tabs and in History: what it is doing ("copying to the local target", "copying photos"),
+dataset or share *n of m*, percentage, amount, speed and time left. Sends report what `zfs send`
+measures against its own size estimate; RDX copies are measured against the dry run. While a job
+runs the bars update every 3 seconds.
 
 Notifications go through Unraid's own system - **one per run**, never one per dataset or
 container:
@@ -341,6 +375,8 @@ PRECHECK → QUIESCE → SNAPSHOT → RESUME → SEND LOCAL → SEND REMOTE → 
 | Target has a snapshot newer than the base | a clear error instead of a rejected stream. |
 | Missed runs (server was off) | optional catch-up on Docker start, relative to the schedule's own age, never to an assumed-infinite one. |
 | Restore clones on pool export | removed automatically on unmount. |
+| Array stopped during an RDX backup | the run is stopped by its process id, the cartridge exported and closed, it stays in the drive with an alert. |
+| RDX cartridge pulled mid-backup | a watchdog ends the run with an alert; the next insertion closes the stale state properly and backs up again. |
 
 ---
 
@@ -361,6 +397,9 @@ shive-snapshot flag|unflag|destroy --snapshot <ds@snap> [--target …] [--recurs
 shive-restore stage|unstage|file|dataset|dr …          (see the script's own header)
 shive-recover [--quiet]
 shive-discover [--refresh]
+
+shive-rdx-run [--no-eject] | release | eject | recover | remind   # RDX - see docs/RDX.md
+shive-rdx-init | shive-rdx-keys | shive-rdx-retire …
 ```
 
 `--dry-run` logs every command that would change something, without running it.
@@ -379,6 +418,8 @@ shive-discover [--refresh]
 | `/boot/config/plugins/shive/shive.cron` | generated cron lines |
 | `/var/local/shive/` | runtime state, locks, discovery cache (volatile) |
 | `/var/log/shive/<id>/` | per-run logs (volatile, path configurable), capped at the newest 200 per schedule |
+| `/boot/config/plugins/shive/rdx/` | RDX settings, passphrase profiles (no secrets), cartridges and shares |
+| key store (a folder on an encrypted pool) | RDX key files, LUKS header backups, passphrase verifiers |
 
 Everything durable lives on the USB flash drive and survives reboots; runtime clutter deliberately
 lives in RAM, both to keep it out of the way and to keep writes to the flash drive low. Retired
@@ -424,13 +465,17 @@ More detail in [`docs/TESTING.md`](docs/TESTING.md).
   may share a name; they're told apart by ID.
 - **The remote host** needs key-based SSH login without a password prompt, plus `zfs`, `find` and
   `rsync` on its PATH. Setting up the key happens outside the plugin.
+- **RDX**: a process that hangs in the kernel after a cartridge was pulled mid-write can only be
+  cleared by a restart (Shive says so in its alert; the cartridge's previous state is safe).
+  Folders without ZFS are copied live and are only as consistent as their last pass.
 
 ---
 
 ## Requirements
 
 Unraid 7.2 or newer (responsive WebGUI structure, ZFS 2.3). Binaries used: `zfs`, `zpool`, `jq`,
-`docker`, `php`, `rsync`, `flock`, `findmnt` - all included with Unraid.
+`docker`, `php`, `rsync`, `flock`, `findmnt`, and for RDX `cryptsetup`, `sgdisk`, `mkfs.exfat`,
+`at` - all included with Unraid.
 
 ---
 
@@ -447,14 +492,19 @@ src/usr/local/emhttp/plugins/shive/
   include/retention.php         age / GFS classification (pure function)
   include/cli.php               CLI used by the scripts (shared logic with the GUI)
   include/api.php               AJAX endpoint
+  include/progress.php          progress of running jobs (read-only, for the tabs and the tile)
+  include/rdx.php               RDX model: cartridges, shares, assignment, key store, brake, fill
+  include/i18n.php, lang/       German translation (messages translated on the way out)
   scripts/shive-run             job runner (state machine, trap-based container resume)
   scripts/shive-send            send/receive abstraction (local:… or ssh://…)
   scripts/shive-prune           retention executor
   scripts/shive-snapshot        manual per-snapshot flag/unflag/destroy
   scripts/shive-restore         stage / file / dataset / DR restore
   scripts/shive-recover         crash safety net, clone + log/state housekeeping
-  scripts/lib/{common,guard-none,guard-docker}.sh
+  scripts/shive-rdx-{run,init,keys,retire,trigger}   RDX backup run, setup, keys, retire, udev hook
+  scripts/lib/{common,guard-none,guard-docker,rdx}.sh
   event/{started,docker_started,stopping_svcs,unmounting_disks}   Unraid array lifecycle hooks
+docs/RDX.md                     the RDX module for users: setup, run, restore, settings
 docs/ARCHITECTURE.md            design, decisions and every bug found along the way
 docs/TESTING.md                 manual tests on a live box, RDX on the production server, verification log
 test/                           stateful zfs/docker/ssh simulator + the regression suite

@@ -200,3 +200,10 @@ body.shive-noselect,body.shive-noselect *{user-select:none!important;-webkit-use
 .shive .shive-modal>h3{margin:0 0 .6rem}
 .shive .shive-modal .shive-mono{word-break:break-all}
 @media (max-width:640px){.shive .shive-form{grid-template-columns:1fr}.shive .shive-statusbar{flex-direction:column;align-items:stretch}}
+/* progress of a running job (Shive.prog): a slim bar plus one line of text; indeterminate = a sliding segment */
+.shive .shive-prog{margin:.3rem 0 .45rem}
+.shive .shive-prog-bar{height:.45rem;border-radius:999px;background:var(--sh-soft2);overflow:hidden}
+.shive .shive-prog-bar>span{display:block;height:100%;border-radius:999px;background:var(--sh-info);transition:width .9s ease}
+.shive .shive-prog-bar.is-ind>span{width:30%;animation:shive-prog-ind 1.6s ease-in-out infinite}
+@keyframes shive-prog-ind{0%{margin-left:-30%}100%{margin-left:100%}}
+.shive .shive-prog-text{margin-top:.2rem;font-size:.85em;opacity:.8}

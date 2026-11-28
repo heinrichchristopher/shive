@@ -984,6 +984,7 @@ function rdx_overview(): array {
   $shares = [];
   foreach ($c['shares'] as $k => $sh) {
     $sh['key'] = (string)$k;
+    $sh['mode'] = $sh['source']['type'] === 'zfs' ? rdx_source_mode($sh['source']['dataset']) : ['mode' => 'live', 'schedules' => []];
     $sh['labels'] = array_map(fn($cid) => $c['cartridges'][$cid]['label'] ?? $cid, $sh['cartridges']);
     $sh['last'] = (object)array_filter(array_map(fn($cid) => (int)($c['cartridges'][$cid]['shares'][$k]['last_success'] ?? 0), array_combine($sh['cartridges'], $sh['cartridges']) ?: []));
     $sh['assign'] = (object)$sh['assign']; $sh['handover'] = (object)$sh['handover'];
@@ -999,12 +1000,67 @@ function rdx_overview(): array {
 }
 
 /* ---------------- WebGUI: shares and the assignment table ---------------- */
+/* Which snapshot does a backup of this ZFS source read?
+   - 'fresh':    RDX takes its own snapshot when the cartridge is inserted (a plain zfs snapshot:
+                 crash-consistent, containers keep running) and removes it afterwards.
+   - 'schedule': an enabled, Docker-aware Shive schedule covers the dataset. Its snapshots are taken
+                 with the containers stopped, so RDX reads the newest of those instead
+                 (prefixes = those schedules' tag prefixes; interval = the shortest of their
+                 intervals, null for a custom cron). RDX's own snapshots never count. */
+function rdx_source_mode(string $ds): array {
+  $under = fn(string $x, string $base) => $x === $base || str_starts_with($x . '/', $base . '/');
+  $prefixes = []; $names = []; $interval = null;
+  static $schedules = null; $schedules ??= shive_schedules();   // read once per request
+  foreach ($schedules as $s) {
+    if (empty($s['enabled']) || empty($s['docker_aware'])) continue;
+    $covered = false;
+    foreach ($s['datasets'] as $d) if ($ds === $d || (!empty($s['recursive']) && $under($ds, $d))) $covered = true;
+    foreach ($s['exclude_datasets'] ?? [] as $x) if ($under($ds, $x)) $covered = false;
+    if (!$covered) continue;
+    $prefixes[] = $s['tag_prefix']; $names[] = $s['name'];
+    $iv = shive_interval_seconds($s);
+    if ($iv !== null) $interval = $interval === null ? $iv : min($interval, $iv);
+  }
+  return $prefixes ? ['mode' => 'schedule', 'prefixes' => $prefixes, 'schedules' => $names, 'interval' => $interval]
+                   : ['mode' => 'fresh', 'prefixes' => [], 'schedules' => [], 'interval' => null];
+}
+/* May this be a backup source? null = yes, otherwise the reason. The source must exist, and it must
+   not hold the key store (keyfiles, headers and verifiers never go onto a cartridge) nor the
+   mount point of the cartridge (the backup would copy itself). */
+function rdx_source_check(array $src, array $cfg): ?string {
+  $within = fn(string $a, string $b) => $a === $b || str_starts_with(rtrim($a, '/') . '/', rtrim($b, '/') . '/');
+  $root = null;
+  if (($src['type'] ?? '') === 'path') {
+    $p = (string)($src['path'] ?? '');
+    if (!rdx_valid_source_path($p)) return 'the source must be a folder below /mnt';
+    if (!is_dir($p)) return sprintf('the source folder does not exist: %s', $p);
+    $root = rtrim($p, '/');
+  } else {
+    if (!function_exists('zfs_datasets')) require_once __DIR__ . '/zfs.php';
+    $d = (string)($src['dataset'] ?? '');
+    static $all = null; $all ??= zfs_datasets();   // one `zfs list` per request, also when every candidate is checked
+    $ds = $all[$d] ?? null;
+    if ($ds === null) return sprintf('the source dataset does not exist: %s', $d);
+    if (preg_match('#^/mnt/#', (string)$ds['mountpoint'])) $root = rtrim($ds['mountpoint'], '/');
+    $ksds = (string)($cfg['KEYSTORE_DATASET'] ?? '');
+    if ($ksds !== '' && ($within($d, $ksds) || $within($ksds, $d))) return 'the source contains the key store - it holds the keyfiles of the cartridges and is never copied onto a cartridge';
+  }
+  if ($root !== null) {
+    $ks = rtrim((string)($cfg['KEYSTORE'] ?? ''), '/');
+    if ($ks !== '' && ($within($ks, $root) || $within($root, $ks))) return 'the source contains the key store - it holds the keyfiles of the cartridges and is never copied onto a cartridge';
+    $alt = rtrim((string)($cfg['ALTROOT'] ?? ''), '/');
+    if ($alt !== '' && ($within($alt, $root) || $within($root, $alt))) return 'the source overlaps the mount point of the cartridge';
+  }
+  return null;
+}
 function rdx_share_add(array $in): array {
   $key = trim((string)($in['key'] ?? ''));
   $cfg = rdx_cfg();
   $src = (array)($in['source'] ?? []);
   $src = ($src['type'] ?? '') === 'path' ? ['type' => 'path', 'path' => rtrim((string)($src['path'] ?? ''), '/')]
                                          : ['type' => 'zfs', 'dataset' => (string)($src['dataset'] ?? '')];
+  if ($key !== '' && rdx_share_get($key)) return ["a share named '$key' already exists"];
+  if ($why = rdx_source_check($src, $cfg)) return [$why];
   return rdx_update(function (&$p, &$c) use ($key, $src, $in, $cfg) {
     if (isset($c['shares'][$key])) return "a share named '$key' already exists";
     $c['shares'][$key] = ['source' => $src, 'cartridges' => array_values(array_map('strval', (array)($in['cartridges'] ?? []))),
@@ -1099,13 +1155,18 @@ function rdx_share_dirs(string $key): array {
 /* sources a new share can use: ZFS datasets, plus top-level folders of pools and array disks */
 function rdx_share_candidates(): array {
   if (!function_exists('zfs_datasets')) require_once __DIR__ . '/zfs.php';
-  $zfs = array_values(array_map(fn($d) => $d['name'], array_filter(zfs_datasets(), fn($d) => substr_count($d['name'], '/') >= 1)));
+  $cfg = rdx_cfg();
+  $zfs = array_values(array_map(fn($d) => $d['name'], array_filter(zfs_datasets(),
+    fn($d) => substr_count($d['name'], '/') >= 1 && rdx_source_check(['type' => 'zfs', 'dataset' => $d['name']], $cfg) === null)));
   $paths = [];
   foreach (glob('/mnt/*/*', GLOB_ONLYDIR) ?: [] as $d) {
     if (preg_match('#^/mnt/(user|user0|disks|remotes|addons|rootshare)/#', $d)) continue;
+    if (rdx_source_check(['type' => 'path', 'path' => $d], $cfg) !== null) continue;
     $paths[] = $d;
   }
-  return ['zfs' => $zfs, 'paths' => $paths];
+  $docker = [];   // dataset => name of the Docker-aware schedule whose snapshot RDX reads for it
+  foreach ($zfs as $d) { $m = rdx_source_mode($d); if ($m['mode'] === 'schedule') $docker[$d] = implode(', ', $m['schedules']); }
+  return ['zfs' => $zfs, 'paths' => $paths, 'docker' => (object)$docker];
 }
 
 /* dashboard tile: one line per active cartridge, only when RDX is set up */

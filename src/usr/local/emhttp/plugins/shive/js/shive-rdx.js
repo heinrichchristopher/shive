@@ -21,11 +21,7 @@ var ShiveRDX = (function () {
   var KS = { green: N('ok'), yellow: N('warning'), red: N('blocked') };
   var KS_LONG = { green: N('all checks passed'), yellow: N('backups run, with a warning'), red: N('no backups until this is fixed') };
   var HANDOVER = { copying: N('copying'), released: N('released') };
-  function phase(p) {   // shive-rdx-run: precheck, open, "sync <share>", "sync <share> pass <n>", scrub
-    var m = /^sync (.+?)(?: pass (\d+))?$/.exec(p || '');
-    if (m) return m[2] ? t('copying %s, pass %d', m[1], m[2]) : t('copying %s', m[1]);
-    return t({ precheck: N('checking'), open: N('opening the cartridge'), scrub: N('scrubbing') }[p] || p);
-  }
+  function phase(p) { return U.rdxPhase(p); }
   function status(s) { return '<span class="shive-badge ' + esc(s) + '">' + esc(t(STATUS[s] || s)) + '</span>'; }
   function cartById(id) { return (M.cartridges || []).filter(function (c) { return c.id === id; })[0]; }
   function label(id) { var c = cartById(id); return c ? c.label : id; }
@@ -41,7 +37,7 @@ var ShiveRDX = (function () {
 
   /* ================================================================ RDX tab */
   var rdx = {
-    init: function () { refresh(); setInterval(function () { if (!$('#rdx-wizard:visible, #rdx-share-form:visible, #rdx-assign:visible, .shive-menu.open, #rdx-settings[open]').length) refresh(); }, 15000); },
+    init: function () { refresh(); Shive.prog.watch(function () { if ($('#shive-rdx').is(':visible') && !$('#rdx-wizard:visible, #rdx-share-form:visible, #rdx-assign:visible').length) refresh(); }); setInterval(function () { if ($('#shive-rdx').is(':visible') && !$('#rdx-wizard:visible, #rdx-share-form:visible, #rdx-assign:visible, .shive-menu.open, #rdx-settings[open]').length) refresh(); }, 15000); },
     render: function () {
       var ks = M.keystore, run = M.running;
       var chip = function (cls, k, v, js) { return '<span class="shive-chip is-' + cls + '"' + (js ? ' onclick="' + js + '" title="' + esc(t('click to change')) + '"' : '') + '><span class="shive-chip-k">' + esc(k) + '</span> ' + v + '</span>'; };
@@ -85,7 +81,7 @@ var ShiveRDX = (function () {
     renderAttention: function () {
       var h = '';
       (M.cartridges || []).forEach(function (c, ci) {
-        var r = c.last_run; if (!r || c.state !== 'active') return;
+        var r = c.last_run; if (!r || c.state !== 'active' || (M.running && M.running.cartridge === c.id)) return;   // a new run is on it
         var bad = BAD.indexOf(r.status) >= 0;
         var orph = (r.orphans || []).filter(function (k) { return (c.orphans_confirmed || []).indexOf(k) < 0; });
         if (!bad && !orph.length) return;
@@ -135,15 +131,17 @@ var ShiveRDX = (function () {
         var r = c.last_run, st = r ? r.status : (c.last_success ? 'ok' : 'new');
         var fp = c.fill_pct, fcls = fp == null ? '' : (fp >= +M.cfg.FILL_STOP ? 'err' : fp >= +M.cfg.FILL_WARN ? 'warn' : 'ok');
         var running = M.running && M.running.cartridge === c.id;
-        return '<div class="shive-tile' + (BAD.indexOf(st) >= 0 ? ' is-bad' : (c.warnings.length ? ' is-warn' : '')) + '">' +
+        return '<div class="shive-tile' + (running ? ' is-run' : BAD.indexOf(st) >= 0 ? ' is-bad' : (c.warnings.length ? ' is-warn' : '')) + '">' +
           '<div class="shive-tile-head"><span><b>' + esc(c.label) + '</b> <span class="shive-mono shive-hint">#' + esc(c.id) + '</span></span>' +
           '<span>' + (running ? status('running') : status(st)) + ' ' + menu([[t('Retire…'), 'ShiveRDX.rdx.retire(\'' + esc(c.id) + '\')'], [t('Download header backup'), 'ShiveRDX.cart.header(\'' + esc(c.id) + '\')']]) + '</span></div>' +
+          '<div data-prog-for="rdx:' + esc(c.id) + '"></div>' +
           '<div class="shive-tile-row"><span class="shive-hint">' + esc(t('Last backup')) + '</span><span>' + esc(ago(c.last_success)) + '</span></div>' +
           '<div class="shive-tile-row"><span class="shive-hint">' + esc(t('Fill')) + '</span><span>' + (fp == null ? '–' : '<span class="shive-bar"><span class="is-' + fcls + '" style="width:' + Math.max(1, Math.min(100, fp)) + '%"></span></span> ' + fp + ' %') + '</span></div>' +
           '<div class="shive-tile-row"><span class="shive-hint">' + esc(t('Profile')) + '</span><span>' + esc(c.profile_name) + '</span></div>' +
           '<div class="shive-tile-row"><span class="shive-hint">' + esc(t('Shares')) + '</span><span>' + (c.set_shares.map(function (s) { return '<span class="shive-tag">' + esc(s) + '</span>'; }).join(' ') || '<span class="shive-hint">' + esc(t('none')) + '</span>') + '</span></div>' +
           (c.warnings.length ? '<div class="shive-tile-warn">' + c.warnings.map(esc).join('<br>') + '</div>' : '') + '</div>';
       }).join('') : '<p class="shive-hint">' + esc(t('No cartridges yet.')) + '</p>');
+      Shive.prog.fill();
     },
     retire: function (id) {
       var c = cartById(id);
@@ -188,9 +186,18 @@ var ShiveRDX = (function () {
     },
     sourceSelect: function (id) {
       var c = (wiz.st && wiz.st.cand) || { zfs: [], paths: [] };
-      return '<select id="' + id + '"><option value="">-</option><optgroup label="' + esc(t('ZFS datasets (backed up from a snapshot)')) + '">' +
+      return '<select id="' + id + '" onchange="ShiveRDX.wiz.srcHint(\'' + id + '\')"><option value="">-</option><optgroup label="' + esc(t('ZFS datasets (backed up from a snapshot)')) + '">' +
         c.zfs.map(function (d) { return '<option value="zfs:' + esc(d) + '">' + esc(d) + '</option>'; }).join('') + '</optgroup><optgroup label="' + esc(t('Folders without ZFS (copied live)')) + '">' +
-        c.paths.map(function (d) { return '<option value="path:' + esc(d) + '">' + esc(d) + '</option>'; }).join('') + '</optgroup></select>';
+        c.paths.map(function (d) { return '<option value="path:' + esc(d) + '">' + esc(d) + '</option>'; }).join('') + '</optgroup></select>' +
+        '<div class="shive-hint" id="' + id + '-hint" style="margin-top:.3rem;max-width:42rem"></div>';
+    },
+    // which snapshot a backup of the chosen source reads, said before it is saved
+    srcHint: function (id) {
+      var v = $('#' + id).val() || '', ty = v.split(':')[0], d = v.substring(ty.length + 1), dk = ((wiz.st && wiz.st.cand) || {}).docker || {}, h = '';
+      if (ty === 'zfs') h = dk[d] ? t('This dataset belongs to the Docker-aware schedule "%s": RDX backs up that schedule\'s newest snapshot, taken with the containers stopped. The backup is as old as that snapshot.', dk[d])
+                                  : t('A snapshot is taken when the cartridge is inserted. The containers keep running, so the state is as consistent as after a power cut (crash-consistent).');
+      else if (ty === 'path') h = t('A folder without ZFS is copied live, in passes - not a consistent state.');
+      $('#' + id + '-hint').text(h);
     },
     ownProfile: function () {
       var lbl = $('#wz-label').val() || t('cartridge');
@@ -239,7 +246,7 @@ var ShiveRDX = (function () {
   var shares = {
     render: function () {
       $('#rdx-shares').html((M.shares || []).length ? M.shares.map(function (s, i) {
-        var src = s.source.type === 'zfs' ? '<span class="shive-mono">' + esc(s.source.dataset) + '</span>' : '<span class="shive-mono">' + esc(s.source.path) + '</span> <span class="shive-tag" title="' + esc(t('no ZFS snapshot: copied live, in passes')) + '">' + esc(t('live')) + '</span>';
+        var src = s.source.type === 'zfs' ? '<span class="shive-mono">' + esc(s.source.dataset) + '</span> <span class="shive-tag" title="' + esc((s.mode || {}).mode === 'schedule' ? t('RDX backs up the newest snapshot of the Docker-aware schedule that covers this dataset.') : t('A snapshot is taken when the cartridge is inserted. The containers keep running, so the state is as consistent as after a power cut (crash-consistent).')) + '">' + esc((s.mode || {}).mode === 'schedule' ? t('last snapshot of "%s"', s.mode.schedules.join(', ')) : t('fresh snapshot')) + '</span>' : '<span class="shive-mono">' + esc(s.source.path) + '</span> <span class="shive-tag" title="' + esc(t('no ZFS snapshot: copied live, in passes')) + '">' + esc(t('live')) + '</span>';
         var b = s.brake, act = function (a) { return a === 'warn' ? ' <span class="shive-hint">' + esc(t('(warn)')) + '</span>' : ''; };
         var last = s.cartridges.map(function (c) { return esc(label(c)) + ' <span class="shive-hint">' + esc(ago((s.last || {})[c])) + '</span>'; }).join('<br>');
         var multi = s.cartridges.length > 1, nAs = Object.keys(s.assign).length, nHo = Object.keys(s.handover).length;
@@ -426,7 +433,21 @@ var ShiveRDX = (function () {
 
   /* ================================================================ Keyring tab */
   var kr = {
-    init: function () { refresh(); var ping = function () { post('rdx_keyring_ping', {}); }; ping(); setInterval(ping, 30000); },
+    // Unraid 7.4 renders every tab of a page group at once (the others are just hidden), so this
+    // init runs on EVERY Shive page view. "The keyring is open" must therefore mean: the Keyring
+    // tab is the one on screen - otherwise it blocks every backup while any Shive tab is open.
+    init: function () {
+      refresh();
+      var open = false, last = 0;
+      var onScreen = function () { return $('#shive-keyring').is(':visible') && !document.hidden; };
+      var tick = function () {
+        if (onScreen()) { if (!open || Date.now() - last > 25000) { post('rdx_keyring_ping', {}); last = Date.now(); open = true; } }
+        else if (open) { post('rdx_keyring_close', {}); open = false; }
+      };
+      tick(); setInterval(tick, 3000);
+      // best effort when the page goes away; the marker expires after 90 s anyway
+      $(window).on('pagehide', function () { if (open) post('rdx_keyring_close', {}); });
+    },
     render: function () {
       var ks = M.keystore;
       var h = '<div class="shive-section-head"><h3><i class="fa fa-shield"></i> ' + esc(t('Key store')) + '</h3>' + (ks.path ? btn(t('Move…'), 'ShiveRDX.kr.storeForm()', 'exchange') : '') + '</div>';

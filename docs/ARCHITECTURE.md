@@ -1219,3 +1219,152 @@ exists); English otherwise. `shive_lang()` in `include/i18n.php` is the only pla
 - Found on the way: a helper alias of `t` (`t2`) hid a missing key from the extractor - JS calls
   `t()` directly; a schedule name must never go through `t()` (a name could equal a catalog key).
 
+## Bug: "the keyring is open" blocked every backup (2026-11-28, found on the production box)
+
+First real use of RDX: the cartridge was set up, but every backup ended with the notification "The
+keyring is open in the WebGUI - nothing was written". Cause: Unraid 7.4's tab layout
+(`MainContentTabbed.php`) evaluates the content of **every** `.page` of the group into one page
+and only hides the inactive ones. `ShiveKeyring.page`'s `ShiveRDX.kr.init()` therefore ran on every
+Shive page view and touched `keyring.open` every 30 s - as long as any Shive tab was open in a
+browser (even the RDX tab used to press "Start backup"), the run saw a fresh marker and skipped.
+The simulator and the screenshots never showed it: they render one page per tab.
+
+Fix: the ping is sent only while the Keyring tab is on screen (`#shive-keyring` visible and the
+browser tab not hidden); leaving it calls the new op `rdx_keyring_close`, which removes the marker
+at once, so "Start backup" in the RDX tab works immediately. The RDX tab's 15 s refresh also runs
+only while that tab is visible. The other tabs' inits still run on each page view (a few extra
+read-only requests), which is harmless. The test harness cannot execute the page JS, so the suite
+pins the API (`rdx_keyring_close`) and the visibility condition in the source.
+
+## Bug: browsers kept old scripts after an update (2026-11-28, production box)
+
+On the production box the dashboard tile stayed English and old in format ("success 16h ago") after
+installing the translated build, although the server delivered the new script. Cause: pages and the
+tile loaded `shive.js`, `shive-tile.js` and the css as `?v=<filemtime>` - but the package is built
+reproducibly with **every mtime zeroed**, so the installed files all have mtime 0: the URL was
+`?v=0` in every release and `Last-Modified` was 1970, which lets a browser reuse a cached file for a
+very long time. This affected every update before the translation too.
+
+Fix: `shive_asset()` (config.php) versions by a **content hash** of the file. Pinned by
+`test/asset-check.php` (same content -> same URL even with mtime 1970, different content -> different
+URL) and a static check that head.php and the pages no longer use `filemtime`. The dashboard tile
+was also verified for real: Chromium, the German catalog, and sample status data (the earlier
+screenshots only covered the tabs).
+
+## Tab titles (2026-11-28)
+
+Unraid translates a tab title from `<pack>/shive.txt`, which Shive writes. That file is missing
+whenever the nav is rendered before it exists: the first page view after a boot (the language pack
+can be unpacked after our boot hook, so `event/started` now also runs `titles-sync`) or after a
+pack update. `shive.js` therefore also translates the tab labels in the browser from the same
+catalog; it does nothing once Unraid has translated them.
+
+## Notifications (2026-11-28)
+
+The description is one fact per line, joined with `<br>` (Unraid shows it as HTML, where a newline is
+only a space - before this every notification was one run-on paragraph; Unraid's own notifications
+use `<br>` too, and e-mail turns it into ". "). The text is HTML-escaped first (container and
+schedule names, "<live>" in the DR hint). A run now says `Snapshot: …`, `Local copy: ok`,
+`Containers: 17 stopped and started`; the container names are the optional long message (`notify -m`),
+which Unraid keeps in the archive and the e-mail but not in the unread list. The RDX done message is
+split the same way (written / cartridge fill / ejected).
+
+
+## RDX: source check, overall light, translation gaps (2026-11-28, found in the VM test round)
+
+- **Backup sources are checked when a share is added** (`rdx_source_check`, also used to filter the
+  candidates the wizard offers). The key store - its dataset, its path, and anything that contains
+  it - is refused: keyfiles, headers and verifiers must never be copied onto a cartridge. A source
+  that does not exist (dataset or folder) is refused instead of failing at the first run, and so is
+  one that overlaps the cartridge's mount point (`ALTROOT`; the backup would copy itself).
+  A duplicate share name is reported before the source is looked at.
+- **The overall traffic light follows RDX.** A cartridge whose last run ended in `error`, `brake`,
+  `nospace` or `interrupted` makes `shive_status_rebuild()` report `error` (the dashboard tile turns
+  red); `shive-rdx-run` refreshes `status.json` when a run ends. A cartridge that is merely due for a
+  reminder stays a warning on the cartridge row only.
+- **Untranslated messages**: ~30 messages reached the GUI in English because the format extractor
+  (`test/i18n-formats.py`) only looked at `die/msg/notify/add_error` in the shell scripts. It now also
+  reads `echo/printf ... >&2` and the validation/API messages in `include/*.php`
+  (`php_messages()`), so the suite fails when one of them has no German text. The bare status word
+  `nospace` (notification subject) has its entry too.
+
+## RDX: which snapshot is read, closing reliably, a pulled cartridge (2026-11-28, build b)
+
+Found in the VM test round (F13, F14, F10); the design changed with them.
+
+**Source snapshot (F14, F15).** Before, a run read the newest `shive-<hex>-…` snapshot of the source,
+whatever made it - including an RDX-own snapshot a dead run left behind (the hold kept it alive), so
+the cartridge silently received an old state for ever. Now (`rdx_source_mode`, CLI `rdx-source-mode`):
+- no Docker-aware schedule covers the dataset → RDX takes its own plain `zfs snapshot`
+  (`shive-<cartridge id>-…`, crash-consistent, containers keep running) when the cartridge is
+  inserted, holds it while it reads, removes it afterwards. Leftovers `shive-<cartridge id>-*` on the
+  source are swept at the start of every share (`sweep_own`).
+- an **enabled Docker-aware** schedule covers it (direct or recursive, minus exclusions) → the newest
+  snapshot with that schedule's tag prefix, taken with the containers stopped. None yet is an error
+  (never a silent fallback); older than twice the schedule's interval is a warning with the age.
+  RDX-own snapshots never count here.
+- The WebGUI says which of the two applies, before saving (source select) and in the share list.
+- Folders without ZFS stay live copies. The rule is the simple one (schedule covers the dataset and is
+  Docker-aware); it does not check that a container really uses the dataset.
+
+**Closing (F13).** `active.json` is the marker of an open cartridge: it is only removed when the
+pool is exported and the mapping closed, otherwise it stays (`dirty`) and every later `recover`
+(each page load, array start), the next run and the array stop retry (`rescue_dead_run`).
+rsync runs in its own process group (`setsid`) and `reap_rsync` ends the group (TERM, then KILL,
+then gives up - never blocks on a process stuck in the kernel); all rsync calls (dry runs too) are
+`&` + `wait`, so a trapped signal interrupts them. Export and close retry (5×, then `export -f`),
+all under `timeout`. `event/stopping_svcs` signals the run by the pid in `active.json` (checked
+against `/proc`, no `pkill -f`), waits up to 60 s, then runs `recover`. The "already open - run
+recover first" dead end is gone: a run with a leftover marker rescues first.
+
+**Pulled cartridge (F10).** While the cartridge is open a watchdog (every 5 s, `SHIVE_RDX_WATCH_SEC`)
+checks medium size, partition and pool health; two bad polls in a row send SIGUSR2 to the run
+(not USR1: blocked in some containers), which stops rsync, tries one forced export and ends as
+`interrupted` with its own alert ("the cartridge was lost during the backup"). If the run does not
+exit within 40 s (stuck in the kernel) the watchdog sends an alert saying to put the cartridge back
+or restart. On the next insertion `rescue_dead_run` first tries the normal close, then
+`rescue_reopen`: `dmsetup remove --force` (only works while nothing holds the mapping), open the
+mapping again under the same name, `zpool clear`, then export and close. `failmode=continue` stays
+forbidden (a spinning, unkillable rsync). A process in D state still needs a reboot - the alert
+says so; the data is never at risk (the previous snapshot on the cartridge is untouched).
+
+Tests: `test/rdx.sh` sections "which snapshot a source is read from" and "busy pool, marker, array
+stop" (fake hooks: `/tmp/fakezpool.busy` makes exports fail N times, ≥50 = stuck even when forced).
+
+## Progress of running jobs (2026-11-28, build c)
+
+`include/progress.php` (API `progress`, also part of `status`) reads what running jobs leave in
+tmpfs - it never writes and needs no helper process:
+- **Schedule sends**: `shive-run` exports `SHIVE_PROGRESS=/var/local/shive/progress/<state key>.send`
+  (and `SHIVE_PROGRESS_STEP=n/m`); `shive-send` then writes a `#start` line (time, the `-nvP`
+  estimate, dataset, step) and runs `zfs send -vP`, whose stderr reports go into that file: one
+  `full`/`incremental` line per snapshot in sending order, `size <total>`, then once a second
+  `HH:MM:SS <bytes> <ds@snap>` (bytes of the snapshot being sent). Done = the sizes of the snapshots
+  before the current one + its bytes. `-vP` only adds reports; the stream and its base are the
+  same. Lines that are not reports (errors) are passed on to stderr after the pipeline, as before.
+  The file is removed after the sends and in `finalize`.
+- **RDX**: `active.json` carries `share`, `share_index/count`, `expect` (new + changed bytes from the
+  dry run) and `sync_start`; the real copy runs with `--info=progress2` into `sync.out` (CR
+  separated; with `--no-human-readable` the bytes carry a `B` suffix - "68190208B"). The stats are
+  read from a CR→LF copy (`sync.txt`). The percentage is measured against `expect`, not rsync's own
+  figure (it grows while rsync scans). Scrub: `zpool status` "x% done … to go". New phase
+  `check <share>` for the dry run.
+- Rate and time left = done / elapsed since the start of the step - steady, no history needed.
+
+The WebGUI (`Shive.prog` in `shive.js`) fills every `[data-prog-for="sched:<id>"|"rdx:<cartridge>"]`
+container: the schedule cards, the History cards, the RDX cartridge cards and the dashboard tile.
+It polls every 3 s while jobs run and every 15 s otherwise; when the set of jobs changes, the tabs
+and the tile reload. A running card no longer shows the raw phase as a message ("running
+(SEND_LOCAL)" was untranslated) and "Last run" keeps showing the last finished run.
+
+## Review: an RDX snapshot carried along by `zfs send -I` (2026-11-28, build c)
+
+Since RDX takes a fresh snapshot of every source (build b), a schedule that sends while an RDX run
+holds its snapshot on the same dataset carries it to the target: `-I @base @new` includes every
+snapshot in between, whatever its name. On the target nothing would ever remove it (retention only
+knows the schedule's prefix) - one stale full-state snapshot per overlap, for ever. `shive-send`
+now removes snapshots named `shive-<RDX cartridge id>-…` from the target right after a successful
+receive (`rdx-ids` lists the ids; ids are shared with schedules and never reused, so the names are
+unambiguous). Verified on real ZFS in the VM.
+Also: `rdx_source_check` and `rdx_source_mode` read `zfs list` / the schedules once per request
+(the share candidates checked every dataset with its own `zfs list`).
