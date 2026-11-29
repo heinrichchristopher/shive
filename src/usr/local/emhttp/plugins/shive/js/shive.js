@@ -5,7 +5,8 @@
    N() marks a string for the catalog that is translated later, where it is shown. */
 var Shive = (function () {
   var API = '/plugins/shive/include/api.php';
-  function esc(s) { return $('<div>').text(s == null ? '' : String(s)).html(); }
+  // HTML-escapes text for element content AND for quoted attribute values (quotes included)
+  function esc(s) { return $('<div>').text(s == null ? '' : String(s)).html().replace(/"/g, '&quot;').replace(/'/g, '&#39;'); }
   var I18N = window.SHIVE_I18N || {};
   function t(fmt) {   // %s / %d are filled in order; any other "%" is literal
     var a = arguments, i = 1;
@@ -58,7 +59,7 @@ var Shive = (function () {
     if (m) return m[2] ? t('copying %s, pass %d', m[1], m[2]) : t('copying %s', m[1]);
     m = /^check (.+)$/.exec(p || '');
     if (m) return t('checking %s', m[1]);
-    return t({ precheck: N('checking'), open: N('opening the cartridge'), scrub: N('scrubbing') }[p] || p);
+    return t({ precheck: N('checking'), open: N('opening the cartridge'), scrub: N('scrubbing'), shred: N('overwriting') }[p] || p);
   }
   function progHtml(j) {
     var rdxShare = j.kind === 'rdx' && /^(sync|check) /.test(j.phase);   // the phase already names the share
@@ -68,7 +69,7 @@ var Shive = (function () {
     if (j.pct != null) parts.push(Math.floor(j.pct) + ' %');
     if (j.done != null && j.total) parts.push(bytes(j.done) + ' / ' + bytes(j.total));
     if (j.rate) parts.push(bytes(j.rate) + '/s');
-    if (j.eta != null && j.pct != null) parts.push(t('about %s left', dur(j.eta)));
+    if (j.eta != null && j.pct != null) parts.push(j.eta < 60 ? t('under 1 min left') : t('about %s left', dur(j.eta)));
     var ind = j.pct == null;
     return '<div class="shive-prog"><div class="shive-prog-bar' + (ind ? ' is-ind' : '') + '"><span' + (ind ? '' : ' style="width:' + Math.max(1, Math.min(100, j.pct)) + '%"') + '></span></div>' +
       '<div class="shive-prog-text">' + esc(parts.join(' · ')) + '</div></div>';
@@ -368,7 +369,7 @@ var Shive = (function () {
     checkParent: function (loc) {
       var tg = sched.parentTarget(loc), hint = $('#f-' + loc + '-parent-hint');
       if (!tg.dataset || (loc === 'remote' && !$('#f-remote-host').val())) { hint.hide(); return; }
-      get('target_parent_status', tg).done(function (r) {
+      post('target_parent_status', tg).done(function (r) {
         if (!r.ok || r.exists) { hint.hide(); return; }
         hint.show().html(t('root <span class="shive-mono">%s</span> does not exist yet', esc(r.root)) + ' – <a onclick="Shive.sched.createParent(\'' + loc + '\')">' + esc(t('create it now')) + '</a>');
       }).fail(function () { hint.hide(); });   // e.g. remote unreachable - testRemote already covers that error
@@ -384,17 +385,18 @@ var Shive = (function () {
     testRemote: function () {
       var spec = 'ssh://' + ($('#f-remote-user').val() || 'root') + '@' + $('#f-remote-host').val() + ':' + ($('#f-remote-port').val() || 22) + '/' + $('#f-remote-ds').val();
       $('#f-remote-result').text(t('testing…'));
-      get('test_remote', { spec: spec }).done(function (r) { $('#f-remote-result').html((r.ok ? '<span class="shive-ok">' + esc(t('OK')) + '</span> ' : '<span class="shive-err">' + esc(t('FAILED')) + '</span> ') + esc(r.output)); });
+      post('test_remote', { spec: spec }).always(function (r, st, x) { r = (r && r.responseJSON) || r || {}; $('#f-remote-result').html((r.ok ? '<span class="shive-ok">' + esc(t('OK')) + '</span> ' : '<span class="shive-err">' + esc(t('FAILED')) + '</span> ') + esc(r.output || r.error || '')); });
     },
     prunePreview: function (id) {
       $('#prune-preview').show().html(esc(t('computing…')));
       get('prune_preview', { id: id }).done(function (r) {
         var h = '<h3>' + esc(t('Prune preview for "%s" (nothing is deleted)', sched.nameOf(id))) + '</h3>';
         var LOC = { source: N('source'), local: N('local target'), remote: N('remote target') };
-        $.each(r.preview, function (loc, p) {
-          if (!p) { h += '<p><b>' + esc(t(LOC[loc] || loc)) + '</b>: ' + esc(t('unavailable')) + '</p>'; return; }
+        $.each(r.preview, function (key, p) {   // key: "<location>:<dataset>"
+          var loc = key.split(':')[0], where = '<b>' + esc(t(LOC[loc] || loc)) + '</b> <span class="shive-mono">' + esc(key.substring(loc.length + 1)) + '</span>';
+          if (!p) { h += '<p>' + where + ': ' + esc(t('unavailable')) + '</p>'; return; }
           var pol = /^age: keep (\d+) days$/.exec(p.policy_summary || ''), polText = pol ? t('age: keep %d days', pol[1]) : p.policy_summary;
-          h += '<p><b>' + esc(t(LOC[loc] || loc)) + '</b> – ' + esc(t('%s: keep %d, destroy %d', polText, p.keep.length, p.destroy.length)) + '</p><ul class="shive-mono">';
+          h += '<p>' + where + ' – ' + esc(t('%s: keep %d, destroy %d', polText, p.keep.length, p.destroy.length)) + '</p><ul class="shive-mono">';
           // retention.php reasons: "newest", "important", "within 30d", "daily 2026-11-26", joined with ", "
           var why = function (r) { return String(r || '').split(', ').map(function (x) {
             var m = /^(hourly|daily|weekly|monthly) (.+)$/.exec(x), w = /^within (\d+)d$/.exec(x);
@@ -658,22 +660,27 @@ var Shive = (function () {
       }).fail(function (x) { toast((x.responseJSON || {}).error || t('stage failed'), false); });
     },
     closeTree: function () { if (br.cur.staged) post('unstage', { id: br.cur.staged }); br.cur.staged = null; $('#b-tree').hide(); },
+    // File and folder names come from the snapshot - anybody with write access to a share chooses
+    // them. They never go into an onclick attribute: handlers get an index into br.cur.paths.
     list: function () {
-      var crumbs = '<a onclick="Shive.br.cd(\'\')">/</a>', acc = '';
-      br.cur.rel.split('/').filter(Boolean).forEach(function (p) { acc += '/' + p; crumbs += ' / <a onclick="Shive.br.cd(\'' + esc(acc) + '\')">' + esc(p) + '</a>'; });
+      var paths = br.cur.paths = [''], at = function (rel) { paths.push(rel); return paths.length - 1; };
+      var crumbs = '<a onclick="Shive.br.cd(0)">/</a>', acc = '';
+      br.cur.rel.split('/').filter(Boolean).forEach(function (p) { acc += '/' + p; crumbs += ' / <a onclick="Shive.br.cd(' + at(acc) + ')">' + esc(p) + '</a>'; });
       $('#b-crumbs').html(crumbs);
       get('browse', { path: br.cur.root + br.cur.rel, target: br.cur.target }).done(function (r) {
         $('#b-tree-rows').html(r.entries.map(function (e) {
-          var rel = br.cur.rel + '/' + e.name;
+          var i = at(br.cur.rel + '/' + e.name);
           if (e.child_dataset) return '<tr><td><i class="fa fa-cube shive-dim"></i> ' + esc(e.name) + ' <span class="shive-hint">' + t('child dataset <span class="shive-mono">%s</span> – its data is in its own snapshots, not in this one', esc(e.child_dataset)) + '</span></td><td></td><td></td>' +
-            '<td>' + btn(t('Open its snapshots'), 'Shive.br.jump(\'' + esc(e.child_dataset) + '\')', 'external-link') + '</td></tr>';
-          return '<tr><td>' + (e.dir ? '<a onclick="Shive.br.cd(\'' + esc(rel) + '\')"><i class="fa fa-folder"></i> ' + esc(e.name) + '</a>' : '<i class="fa fa-file-o shive-dim"></i> ' + esc(e.name)) + '</td><td>' + (e.dir ? '' : bytes(e.size)) + '</td><td>' + fmtTs(e.mtime) + '</td>' +
-            '<td>' + ico('undo', t('Restore…'), 'Shive.br.restoreDialog(\'' + esc(rel) + '\')') + '</td></tr>';
+            '<td>' + btn(t('Open its snapshots'), 'Shive.br.jump(' + at(e.child_dataset) + ')', 'external-link') + '</td></tr>';
+          return '<tr><td>' + (e.dir ? '<a onclick="Shive.br.cd(' + i + ')"><i class="fa fa-folder"></i> ' + esc(e.name) + '</a>' : '<i class="fa fa-file-o shive-dim"></i> ' + esc(e.name)) + '</td><td>' + (e.dir ? '' : bytes(e.size)) + '</td><td>' + fmtTs(e.mtime) + '</td>' +
+            '<td>' + ico('undo', t('Restore…'), 'Shive.br.restoreAt(' + i + ')') + '</td></tr>';
         }).join('') || '<tr><td colspan="4" class="shive-hint">' + esc(t('empty')) + '</td></tr>');
       }).fail(function (x) { toast((x.responseJSON || {}).error || t('browse failed'), false); });
     },
-    cd: function (rel) { br.cur.rel = rel; br.list(); },
-    jump: function (ds) { br.closeTree(); $('#b-target').val('local'); br.fillDs(); $('#b-dataset').val(ds); br.snaps(); },
+    cd: function (i) { br.cur.rel = br.cur.paths[i] || ''; br.list(); },
+    restoreAt: function (i) { br.restoreDialog(br.cur.paths[i] || ''); },
+    restoreHere: function () { br.restoreDialog(br.cur.rel); },
+    jump: function (j) { var ds = br.cur.paths[j]; br.closeTree(); $('#b-target').val('local'); br.fillDs(); $('#b-dataset').val(ds); br.snaps(); },
     liveDest: function (rel) {
       var d = datasets.filter(function (x) { return x.name === br.cur.snapshot.split('@')[0]; })[0];
       return (d && d.mountpoint !== 'none' ? d.mountpoint : '/mnt/user/…') + rel;

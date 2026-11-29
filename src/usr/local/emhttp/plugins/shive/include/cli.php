@@ -26,6 +26,7 @@
      rdx-source-mode <dataset>      which snapshot a backup reads: fresh (own) or the Docker-aware schedule's
      rdx-cfg-set                    stdin: JSON settings to merge into rdx.cfg (validated)
      rdx-keystore-status            traffic light of the key store as JSON
+     rdx-keystore-orphans           key files / header backups that belong to no active cartridge (JSON list)
      rdx-audit <action> [k=v ...]   append a line to the key store's audit.log (never secrets)
      rdx-passphrase                 print a newly generated Diceware passphrase
      rdx-strength                   stdin: passphrase -> strength JSON
@@ -171,6 +172,7 @@ switch ($cmd) {
   case 'rdx-ids': foreach (array_keys(rdx_load_cartridges()['cartridges']) as $id) echo $id, "\n"; break;
   case 'rdx-source-mode': $out(rdx_source_mode((string)($argv[2] ?? ''))); break;
   case 'rdx-keystore-status': $out(rdx_keystore_status()); break;
+  case 'rdx-keystore-orphans': $out(rdx_keystore_orphans(rdx_cfg()['KEYSTORE'])); break;
   case 'rdx-audit':
     $kv = [];
     foreach (array_slice($argv, 3) as $a) { [$k, $v] = array_pad(explode('=', $a, 2), 2, ''); $kv[$k] = $v; }
@@ -231,7 +233,7 @@ switch ($cmd) {
   case 'rdx-cart-update':
     $in = json_decode((string)stream_get_contents(STDIN), true);
     $id = (string)($in['id'] ?? '');
-    $allowed = ['passphrase_slot', 'keyfile_slot', 'profile', 'profile_generation', 'verified', 'header', 'last_seen'];
+    $allowed = ['passphrase_slot', 'keyfile_slot', 'profile', 'profile_generation', 'verified', 'header', 'last_seen', 'wipe'];
     $err = rdx_update(function (&$p, &$c) use ($id, $in, $allowed) {
       if (!isset($c['cartridges'][$id])) return false;
       foreach ($allowed as $k) if (array_key_exists($k, $in)) $c['cartridges'][$id][$k] = $in[$k];

@@ -138,7 +138,11 @@ rdx_rotation_drop() { rm -f "$RDX_VAR/rotation/$1.pass" "$RDX_VAR/rotation/$1.un
 # ---- dock, cartridge content, pool prerequisites ----------------------------------
 rdx_dock_dev() { echo "/dev/disk/by-id/$RDX_DOCK_BYID"; }
 # Setup, backup runs and keyring actions on a cartridge never overlap: one lock for the dock.
-rdx_lock_dock() { exec 6>"$RDX_VAR/dock.lock"; flock -n 6 || die "the RDX dock is busy (a backup, setup or keyring action is running)"; }
+# (RDX_DOCK_LOCKED=1: a parent script already holds it on fd 6 and starts this one as its child)
+rdx_lock_dock() {
+  [ "${RDX_DOCK_LOCKED:-}" = 1 ] && return 0
+  exec 6>"$RDX_VAR/dock.lock"; flock -n 6 || die "the RDX dock is busy (a backup, setup or keyring action is running)"
+}
 # The key store must pass the traffic light before secrets are written into it.
 rdx_store_ok() {
   local st; st=$($SHIVE_CLI rdx-keystore-status)
@@ -204,6 +208,18 @@ rdx_inspect() {
   fi
 }
 
+# rdx_drop_stale_keys <luks-uuid>: a cartridge was erased and set up again - the key file of its old
+# LUKS container and the header backups of that container open nothing any more.
+rdx_drop_stale_keys() {
+  local uuid="$1" h
+  [[ "$uuid" =~ ^[0-9a-f-]{36}$ ]] || return 0
+  rm -f "${RDX_KEYSTORE:?}/keys/$uuid.key"
+  for h in "$RDX_KEYSTORE"/headers/*.img; do
+    [ -f "$h" ] && [ "$(cryptsetup luksUUID "$h" 2>/dev/null)" = "$uuid" ] && { rm -f "$h"; log "removed the stale header backup $(basename "$h")"; }
+  done
+  return 0
+}
+
 # rdx_cart_rotate <cartridge-id> <device> <keyfile> <cartridge-json> <profile-generation>
 # Moves a cartridge to the passphrase in RDX_PASS (the open rotation window), renews the header
 # backup and records slot, generation and header epoch. Prints the new slot; rc 2 = the old slot
@@ -221,3 +237,66 @@ rdx_cart_rotate() {
   return $(( rc == 2 ? 2 : 0 ))
 }
 
+
+# ---- overwriting a cartridge completely ---------------------------------------------------
+# The only place that decides which device may be overwritten, and the only device that ever can
+# be is the registered dock. Everything that is doubtful stops with a message, nothing is guessed.
+# rdx_shred_target <cartridge-id>   sets SH_DEV (real path), SH_SIZE, SH_SERIAL, SH_SEQ
+#   - the registered dock, a whole disk, with the udev serial that was recorded at registration
+#   - not the Unraid boot device, nothing of it mounted, mapped or used by another device
+#   - the medium has the capacity of this cartridge, and either its LUKS container is this
+#     cartridge's (UUID) or it has none any more (an earlier overwrite was interrupted: the header
+#     is gone, so the capacity and the label typed by the person are what identifies it)
+# shellcheck disable=SC2034  # the SH_* results are read by the caller
+rdx_shred_target() {
+  local cid="$1" cart want serial boot size b h uuid mounted other
+  [ -n "$RDX_DOCK_BYID" ] || die "no RDX dock registered"
+  [[ "$RDX_DOCK_BYID" =~ ^usb-[A-Za-z0-9._:-]+$ ]] && [[ "$RDX_DOCK_BYID" != *-part* ]] || die "the registered dock is not a whole USB disk"
+  [ -e "$(rdx_dock_dev)" ] || die "the registered dock is not connected"
+  cart=$($SHIVE_CLI rdx-cart-get "$cid") || die "unknown cartridge [$cid]"
+  SH_DEV=$(readlink -f "$(rdx_dock_dev)")
+  [ "$(lsblk -dno TYPE "$SH_DEV" 2>/dev/null | head -1)" = disk ] || die "$SH_DEV is not a whole disk"
+  boot=$(findmnt -no SOURCE /boot 2>/dev/null | sed 's/[0-9]*$//')
+  if [ -n "$boot" ] && [ "$(readlink -f "$boot")" = "$SH_DEV" ]; then die "that is the Unraid boot device"; fi
+  serial=$(udevadm info --query=property --name="$SH_DEV" 2>/dev/null | sed -n 's/^ID_SERIAL=//p')
+  want=$($SHIVE_CLI rdx-config | jq -r '.DOCK_SERIAL // ""')
+  { [ -n "$want" ] && [ "$serial" = "$want" ]; } || die "the device is not the registered dock (serial differs)"
+  mounted=$(findmnt -rno SOURCE 2>/dev/null | awk -v d="$SH_DEV" 'index($0, d) == 1 {print; exit}')
+  [ -z "$mounted" ] || die "the cartridge is mounted ($mounted)"
+  b=$(basename "$SH_DEV")
+  for h in /sys/block/"$b"/holders/* /sys/block/"$b"/"$b"*/holders/*; do
+    [ -e "$h" ] && die "the cartridge is in use ($(basename "$h")) - a backup may be running"
+  done
+  size=$(lsblk -bdno SIZE "$SH_DEV" 2>/dev/null | head -1)
+  [ "${size:-0}" -gt 0 ] 2>/dev/null || die "no cartridge in the dock"
+  [ "$size" = "$(jq -r .capacity <<<"$cart")" ] || die "the cartridge in the dock does not have the capacity of $(jq -r .label <<<"$cart")"
+  if cryptsetup isLuks "$(rdx_dock_dev)-part2" 2>/dev/null; then
+    uuid=$(cryptsetup luksUUID "$(rdx_dock_dev)-part2" 2>/dev/null)
+    [ "$uuid" = "$(jq -r .luks_uuid <<<"$cart")" ] || {
+      other=$($SHIVE_CLI rdx-cart-get "$uuid" 2>/dev/null | jq -r '.label // empty')
+      die "the cartridge in the dock is ${other:-not $(jq -r .label <<<"$cart")} - nothing was overwritten"
+    }
+  else
+    [ "$(jq -r .state <<<"$cart")" = retired ] || die "the cartridge in the dock has no encrypted container - it is not $(jq -r .label <<<"$cart")"
+    # Without the header only the capacity and the typed label speak for it - and RDX cartridges of
+    # one size all have the same capacity. What is left of an erased or half overwritten cartridge
+    # carries no signature at all; a cartridge with a partition table or a file system on it is
+    # somebody's data, never this one.
+    local p sigs=""
+    for p in "$(rdx_dock_dev)" "$(rdx_dock_dev)"-part*; do
+      [ -e "$p" ] && sigs+="$(blkid -p -o export "$p" 2>/dev/null | sed -n 's/^\(TYPE\|PTTYPE\)=//p' | tr '\n' ' ')"
+    done
+    [ -z "${sigs// /}" ] || die "the cartridge in the dock is not $(jq -r .label <<<"$cart"): it has no Shive container but holds data ($(tr -s ' ' '\n' <<<"$sigs" | sed '/^$/d' | sort -u | paste -sd, -)) - nothing was overwritten"
+  fi
+  SH_SIZE="$size"; SH_SERIAL="$serial"; SH_SEQ=$(cat "/sys/block/$b/diskseq" 2>/dev/null || true)
+}
+# rdx_shred_same  - still the very same device and medium that rdx_shred_target approved? Run every
+# second while shred writes; one difference ends the job on the spot.
+rdx_shred_same() {
+  local b; b=$(basename "$SH_DEV")
+  [ "$(readlink -f "$(rdx_dock_dev)")" = "$SH_DEV" ] || return 1
+  [ "$(lsblk -bdno SIZE "$SH_DEV" 2>/dev/null | head -1)" = "$SH_SIZE" ] || return 1
+  [ "$(udevadm info --query=property --name="$SH_DEV" 2>/dev/null | sed -n 's/^ID_SERIAL=//p')" = "$SH_SERIAL" ] || return 1
+  [ "$(cat "/sys/block/$b/diskseq" 2>/dev/null || true)" = "$SH_SEQ" ] || return 1
+  return 0
+}

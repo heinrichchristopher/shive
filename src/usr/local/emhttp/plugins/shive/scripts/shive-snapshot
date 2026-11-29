@@ -44,9 +44,9 @@ set_flag_at() {  # <target-spec> <dataset> <1|0>  -> 0 ok, 1 failed, 2 snapshot 
     T_TYPE="$SAVE_TYPE"; T_DS="$SAVE_DS"; T_HOST="$SAVE_HOST"; T_PORT="$SAVE_PORT"; T_USER="$SAVE_USER"
     return 3
   fi
-  local list
-  if [ $REC = 1 ]; then list=$(t_exec zfs list -H -r -o name "$ds" 2>/dev/null); else list="$ds"; fi
-  for d in $list; do
+  local list=()
+  if [ $REC = 1 ]; then mapfile -t list < <(t_exec zfs list -H -r -o name "$ds" 2>/dev/null); else list=("$ds"); fi
+  for d in "${list[@]}"; do
     t_exec zfs list -H -o name "$d@$SNAP" >/dev/null 2>&1 || continue
     found=1
     if [ "$on" = 1 ]; then
@@ -97,13 +97,14 @@ case "$CMD" in
       [ "$newest" = "$SNAP" ] && die "$DS@$SNAP is the newest snapshot of its schedule on this backup target - the next backup continues from it. Deleting it would break incremental replication and force a full re-send. Delete an older snapshot instead; retention removes this one on its own once a newer one has arrived."
     fi
     # a snapshot with clones cannot be destroyed - report that clearly instead of a raw zfs error
-    for d in $(targets); do
+    mapfile -t TREE < <(targets)   # one name per line: dataset names may contain spaces
+    for d in "${TREE[@]}"; do
       t_exec zfs list -H -o name "$d@$SNAP" >/dev/null 2>&1 || continue
       cl=$(t_exec zfs get -H -o value clones "$d@$SNAP" 2>/dev/null || echo -)
       [ "$cl" != "-" ] && [ -n "$cl" ] && die "$d@$SNAP still has clones ($cl) - remove them first (Snapshots tab: close any open browse view)"
     done
     rc=0
-    for d in $(targets); do
+    for d in "${TREE[@]}"; do
       t_exec zfs list -H -o name "$d@$SNAP" >/dev/null 2>&1 || continue
       run_cmd t_exec zfs destroy "$d@$SNAP" || { log "destroy failed: $d@$SNAP"; rc=1; }
     done

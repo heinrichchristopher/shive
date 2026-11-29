@@ -143,6 +143,8 @@ function rdx_cartridge_defaults(): array {
           'used' => 0, 'free' => 0,   // pool usage after the last run (spreads new directories by free space)
           'orphans_confirmed' => [],  // orphaned datasets the user confirmed for deletion (WebGUI)
           'reminded' => 0,            // last "not seen for N days" reminder
+          'retired' => 0,             // when it was retired
+          'wipe' => '',               // retired: '' data kept (the passphrase still opens it) | quick (header gone) | running | incomplete | full (overwritten completely)
           'header' => ['time' => 0, 'epoch' => 0],
           'shares' => (object)[]]; // per share on this cartridge: {files, bytes, last_success, snapshot}
 }
@@ -172,7 +174,7 @@ function rdx_norm_cartridges(array $c): array {
     $x = array_replace(rdx_cartridge_defaults(), $x);
     $x['id'] = (string)$id;
     foreach (['profile_generation', 'passphrase_slot', 'keyfile_slot', 'created', 'capacity', 'last_seen', 'last_success', 'runs',
-              'runs_since_scrub', 'last_scrub', 'verified', 'used', 'free', 'reminded'] as $k) $x[$k] = (int)$x[$k];
+              'runs_since_scrub', 'last_scrub', 'verified', 'used', 'free', 'reminded', 'retired'] as $k) $x[$k] = (int)$x[$k];
     $x['orphans_confirmed'] = array_values(array_map('strval', (array)$x['orphans_confirmed']));
     $x['header'] = array_merge(['time' => 0, 'epoch' => 0], (array)$x['header']);
     $x['shares'] = (array)$x['shares'];
@@ -223,6 +225,7 @@ function rdx_validate(array $profiles, array $carts): array {
     if (!rdx_valid_id((string)$id) || $c['id'] !== (string)$id) { $e[] = "cartridge '$id': invalid id"; continue; }
     if (!rdx_valid_label($c['label'])) $e[] = "cartridge [$id]: label must be 1-47 characters (letters, digits, ._-), starting with a letter or digit";
     if (!in_array($c['state'], ['active', 'retired'], true)) $e[] = "cartridge [$id]: state must be active or retired";
+    if (!in_array($c['wipe'], ['', 'quick', 'running', 'incomplete', 'full'], true)) $e[] = "cartridge [$id]: invalid wipe state";
     if ($c['state'] === 'active') {
       $lk = strtolower($c['label']);
       if (isset($labels[$lk])) $e[] = "cartridge [$id]: label '{$c['label']}' is already used by [{$labels[$lk]}]";
@@ -763,7 +766,26 @@ function rdx_keystore_status(?array $cfg = null): array {
   }
   $levels = array_column($checks, 'level');
   $level = in_array('red', $levels, true) ? 'red' : (in_array('yellow', $levels, true) ? 'yellow' : 'green');
-  return ['path' => $path, 'dataset' => $ds, 'level' => $level, 'backup_allowed' => $level !== 'red', 'checks' => $checks];
+  return ['path' => $path, 'dataset' => $ds, 'level' => $level, 'backup_allowed' => $level !== 'red', 'checks' => $checks,
+          'orphans' => $dirsOk ? rdx_keystore_orphans($path) : []];
+}
+/* Files in the key store that belong to no active cartridge: the key file of a cartridge that was set
+   up again over the old one, a header backup whose cartridge is gone. They open nothing any more
+   but are secret material, so the Keyring tab lists them and deletes them on request. Never
+   deleted by themselves: after losing cartridges.json they are the way to take a cartridge back. */
+function rdx_keystore_orphans(string $path): array {
+  $c = rdx_load_cartridges(); $uuids = []; $ids = [];
+  foreach ($c['cartridges'] as $id => $x) if ($x['state'] === 'active') { $ids[(string)$id] = 1; $uuids[(string)$x['luks_uuid']] = 1; }
+  $out = [];
+  foreach (glob(rtrim($path, '/') . '/keys/*.key') ?: [] as $f) {
+    $n = basename($f, '.key');
+    if (rdx_valid_uuid($n) && !isset($uuids[$n])) $out[] = 'keys/' . basename($f);
+  }
+  foreach (glob(rtrim($path, '/') . '/headers/*.img') ?: [] as $f) {
+    $n = basename($f, '.img');
+    if (rdx_valid_id($n) && !isset($ids[$n])) $out[] = 'headers/' . basename($f);
+  }
+  return $out;
 }
 
 /* ---------------- model operations used by shive-rdx-keys ---------------- */
@@ -978,6 +1000,11 @@ function rdx_overview(): array {
       if ((int)$cfg['REMIND_DAYS'] > 0 && $seen && $now - $seen > (int)$cfg['REMIND_DAYS'] * 86400) $w[] = 'not seen for ' . intdiv($now - $seen, 86400) . ' days';
     }
     $x['warnings'] = $w;
+    // a job that was running when the server went down is not running any more
+    if ($x['wipe'] === 'running') {
+      $sj = rdx_json_file(RDX_VAR . '/run/shred.json');
+      if (!$sj || ($sj['cartridge'] ?? '') !== $id || empty($sj['pid']) || !file_exists('/proc/' . (int)$sj['pid'])) $x['wipe'] = 'incomplete';
+    }
     $x['shares'] = (object)$x['shares'];
     $carts[] = $x;
   }

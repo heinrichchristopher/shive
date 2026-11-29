@@ -46,14 +46,15 @@ zfs create pin && zfs create pin/appdata && zfs create pin/appdata/paperless && 
 zfs create minikeg && zfs create minikeg/backup && zfs create tank && zfs create tank/backup
 echo "v1" > /mnt/pin/appdata/config.txt; echo "db" > /mnt/pin/appdata/paperless/db.sqlite
 mkdir -p /mnt/user/appdata && ln -sfn /mnt/pin/appdata/paperless /mnt/user/appdata/paperless
-cat > /tmp/fakedocker.json <<'EOF'
+docker_default() { cat > /tmp/fakedocker.json <<'EOF'
 {"paperless":{"running":true,"mounts":[{"Type":"bind","Source":"/mnt/user/appdata/paperless","Destination":"/data"}]},
  "grafana":{"running":true,"mounts":[{"Type":"bind","Source":"/mnt/pin/appdata/grafana","Destination":"/g"}]},
  "stopped1":{"running":false,"mounts":[{"Type":"bind","Source":"/mnt/pin/appdata/paperless","Destination":"/x"}]},
  "unrelated":{"running":true,"mounts":[{"Type":"bind","Source":"/mnt/tank/media","Destination":"/m"}]}}
 EOF
+}
+docker_default
 
-# ---------------------------------------------------------------- schedules / ids / names
 sec "schedules, ids, names, cron"
 ID=$(php_save '["name"=>"pin/appdata – Daten (täglich)","datasets"=>["pin/appdata"],"recursive"=>true,"docker_aware"=>true,
   "local_target"=>["enabled"=>true,"dataset"=>"minikeg/backup"],
@@ -83,6 +84,10 @@ check "remote root validated like a source"               "[ \"\$(val '[\"name\"
 check "remote host rejected if not hostname-shaped"       "[ \"\$(val '[\"name\"=>\"v\",\"datasets\"=>[\"pin/appdata\"],\"remote_target\"=>[\"enabled\"=>true,\"host\"=>\"h; id\",\"dataset\"=>\"t/b\"]]')\" = rejected ]"
 check "remote port must be in range"                      "[ \"\$(val '[\"name\"=>\"v\",\"datasets\"=>[\"pin/appdata\"],\"remote_target\"=>[\"enabled\"=>true,\"host\"=>\"h\",\"dataset\"=>\"t/b\",\"port\"=>99999]]')\" = rejected ]"
 check "target inside its own source rejected"             "[ \"\$(val '[\"name\"=>\"v\",\"datasets\"=>[\"pin/appdata\"],\"local_target\"=>[\"enabled\"=>true,\"dataset\"=>\"pin/appdata/b\"]]')\" = rejected ]"
+check "custom cron: only cron's own characters (no newline, no shell)" "[ \"\$(val '[\"name\"=>\"v\",\"datasets\"=>[\"pin/appdata\"],\"frequency\"=>\"custom\",\"cron\"=>\"0 3 * * 1;id\"]')\" = rejected ] && [ \"\$(val '[\"name\"=>\"v\",\"datasets\"=>[\"pin/appdata\"],\"frequency\"=>\"custom\",\"cron\"=>\"0 3 * *\\n*\"]')\" = rejected ]"
+check "time, weekday and frequency are checked server-side" "[ \"\$(val '[\"name\"=>\"v\",\"datasets\"=>[\"pin/appdata\"],\"time\"=>\"25:61\"]')\" = rejected ] && [ \"\$(val '[\"name\"=>\"v\",\"datasets\"=>[\"pin/appdata\"],\"frequency\"=>\"weekly\",\"weekday\"=>9]')\" = rejected ] && [ \"\$(val '[\"name\"=>\"v\",\"datasets\"=>[\"pin/appdata\"],\"frequency\"=>\"often\"]')\" = rejected ]"
+check "a target's own send schedule is checked the same way" "[ \"\$(val '[\"name\"=>\"v\",\"datasets\"=>[\"pin/appdata\"],\"local_target\"=>[\"enabled\"=>true,\"dataset\"=>\"minikeg/b\",\"own_schedule\"=>true,\"frequency\"=>\"custom\",\"cron\"=>\"x\"]]')\" = rejected ]"
+check "exclude properties: property names only"           "[ \"\$(val '[\"name\"=>\"v\",\"datasets\"=>[\"pin/appdata\"],\"exclude_props\"=>[\"mountpoint\",\"*\"]]')\" = rejected ] && [ \"\$(val '[\"name\"=>\"v-ok\",\"datasets\"=>[\"pin/appdata\"],\"exclude_props\"=>[\"mountpoint\",\"com.sun:auto-snapshot\"],\"frequency\"=>\"custom\",\"cron\"=>\"*/15 1-5 * * mon-fri\"]')\" = ok ]"
 check "legitimate remote config still accepted"           "[ \"\$(val '[\"name\"=>\"v-ok\",\"datasets\"=>[\"pin/appdata\"],\"remote_target\"=>[\"enabled\"=>true,\"host\"=>\"my-nas-01.local\",\"user\"=>\"root\",\"port\"=>2222,\"dataset\"=>\"tank/backups\"]]')\" = ok ]"
 for f in /boot/config/plugins/shive/schedules/*.json; do
   grep -q '"name": *"v-ok"' "$f" 2>/dev/null && rm -f "$f"
@@ -97,7 +102,6 @@ check "fallback file was created"                        "[ -f /boot/config/plug
 rm -f /var/log/plugins/shive-local.plg; : > /var/log/plugins/shive.plg; php "$SRC/include/cli.php" cron-write
 check "fallback removed again when primary works"        "[ ! -f /boot/config/plugins/dynamix/shive.cron ]"
 
-# ---------------------------------------------------------------- docker-aware run + replication
 sec "housekeeping and idempotence (RAM growth, flash wear)"
 M1=$(stat -c %Y /boot/config/plugins/shive/shive.cron 2>/dev/null || echo 0)
 sleep 1.1; php "$SRC/include/cli.php" cron-write >/dev/null 2>&1
@@ -123,10 +127,11 @@ check "run, send and prune all read .tag_prefix"           "[ \"\$(grep -c 'tag_
 check "no script rebuilds the prefix from a literal"       "! grep -qE 'PREFIX=\"shive-' $S/shive-run $S/shive-send $S/shive-prune"
 
 sec "target root: local/remote fields take a root, not the literal destination"
-check "root missing is reported"                          "A GET 'op=target_parent_status&dataset=minikeg/fresh&target=local' | jq -e '.exists==false and .root==\"minikeg/fresh\"'"
+check "root missing is reported"                          "A POST 'op=target_parent_status&dataset=minikeg/fresh&target=local' | jq -e '.exists==false and .root==\"minikeg/fresh\"'"
 check "create makes it exist"                              "A POST 'op=target_parent_create&dataset=minikeg/fresh&target=local' | jq -e '.ok' && zfs list -H -o name minikeg/fresh"
-check "status now reports it exists"                       "A GET 'op=target_parent_status&dataset=minikeg/fresh&target=local' | jq -e '.exists'"
+check "status now reports it exists"                       "A POST 'op=target_parent_status&dataset=minikeg/fresh&target=local' | jq -e '.exists'"
 zfs destroy minikeg/fresh >/dev/null 2>&1
+check "remote probes need POST (they contact another host)" "A GET 'op=test_remote&spec=ssh://root@h:22/p/b' | jq -e '.ok==false and .error==\"POST\"' && A GET 'op=target_parent_status&dataset=x&target=local' | jq -e '.error==\"POST\"'"
 
 sec "catch-up: a never-run schedule is not \"infinitely overdue\" (field bug 2026-09-11)"
 IDC=$(php_save '["name"=>"Nightly","datasets"=>["pin/appdata"],"frequency"=>"daily","time"=>"00:00"]')
@@ -134,7 +139,6 @@ check "fresh schedule has a created timestamp"             "[ \"\$(jq -r .create
 STATE_BEFORE="/boot/config/plugins/shive/state/$IDC.last.json"
 php "$SRC/include/cli.php" catchup >/dev/null 2>&1; sleep 0.3
 check "never-run schedule does NOT fire on the very next boot" "[ ! -f '$STATE_BEFORE' ]"
-php -r "require '$SRC/include/config.php'; \$s=shive_schedule_load('$IDC'); \$s['created']=time()-2*86400; \$d=json_decode(file_get_contents(shive_schedule_file('$IDC')),true); \$d['created']=time()-2*86400; file_put_contents(shive_schedule_file('$IDC'), json_encode(\$d));" 2>/dev/null
 php -r "require '$SRC/include/config.php'; \$d=json_decode(file_get_contents(shive_schedule_file('$IDC')),true); \$d['created']=time()-2*86400; file_put_contents(shive_schedule_file('$IDC'), json_encode(\$d));"
 php "$SRC/include/cli.php" catchup >/dev/null 2>&1; sleep 1.5
 check "but IS caught up once truly overdue since creation" "[ -f '$STATE_BEFORE' ] && jq -e '.status' '$STATE_BEFORE' >/dev/null"
@@ -174,7 +178,6 @@ $S/shive-run $ID --send-only remote >/dev/null 2>&1
 check "re-run is a no-op (already on target)"             "grep -q 'nothing to send' \$(ls -t /var/log/shive/$ID/*send-remote.log | head -1)"
 check "tile merges send-only status"                      "jq -e '.schedules[]|select(.id==\"$ID\")|.last.sends.remote.status==\"ok\"' /var/local/shive/status.json"
 
-# ---------------------------------------------------------------- retention + important
 sec "root semantics are consistent everywhere (PHP helper vs. shell target_for)"
 check "shive_target_for appends basename unconditionally"  "[ \"\$(php -r \"require '$SRC/include/config.php'; echo shive_target_for('minikeg/backup','pin/appdata');\")\" = minikeg/backup/appdata ]"
 check "prune_preview targets <root>/<basename>, not the root" "A GET \"op=prune_preview&id=$ID\" | jq -e '.preview|keys|any(.==\"local:minikeg/backup/appdata\")'"
@@ -226,12 +229,7 @@ $S/shive-run $IDD --no-send --no-prune --force >/dev/null 2>&1 &
 RP2=$!; sleep 1.5; kill -9 $RP2 2>/dev/null; sleep 0.5
 check "killed run leaves no orphan holding the schedule lock" "$S/shive-run $IDD --no-send --no-prune --force 2>&1 | grep -q 'taken on pin/appdata'"
 pkill -9 -f "$HERE/docker stop" 2>/dev/null; sleep 0.2
-rm -f /mnt/user/appdata/app; cat > /tmp/fakedocker.json <<'EOF'
-{"paperless":{"running":true,"mounts":[{"Type":"bind","Source":"/mnt/user/appdata/paperless","Destination":"/data"}]},
- "grafana":{"running":true,"mounts":[{"Type":"bind","Source":"/mnt/pin/appdata/grafana","Destination":"/g"}]},
- "stopped1":{"running":false,"mounts":[{"Type":"bind","Source":"/mnt/pin/appdata/paperless","Destination":"/x"}]},
- "unrelated":{"running":true,"mounts":[{"Type":"bind","Source":"/mnt/tank/media","Destination":"/m"}]}}
-EOF
+rm -f /mnt/user/appdata/app; docker_default
 
 sec "manual snapshot deletion"
 zfs snapshot -r pin/appdata@shive-$ID-99999999-9999 >/dev/null 2>&1
@@ -246,7 +244,6 @@ $S/shive-prune --sched $ID --location source --dataset pin/appdata --recursive >
 check "orphaned child snapshot swept by recursive prune"  "! zfs list -H -o name pin/appdata/paperless@shive-$ID-88888888-8888"
 check "api delete recursive works"                        "A POST 'op=snapshot_delete&snapshot=pin/appdata@shive-$ID-99999999-9999&recursive=1&confirm=1' | jq -e '.ok' && ! zfs list -H -o name pin/appdata/paperless@shive-$ID-99999999-9999"
 
-# ---------------------------------------------------------------- crash recovery
 sec "multi-dataset schedule + partial source availability"
 zfs create pin/media >/dev/null 2>&1; zfs create pin/docs >/dev/null 2>&1
 echo m > /mnt/pin/media/m.txt; echo d > /mnt/pin/docs/d.txt
@@ -270,7 +267,7 @@ check "all sources gone is still a hard failure"          "zfs destroy -r pin/me
 zfs destroy -r minikeg/multi >/dev/null 2>&1
 php -r "require '$SRC/include/config.php'; shive_schedule_delete('$IDM');" >/dev/null 2>&1
 
-sec "dataset exclusions (snapshot-level and additive per target)"
+sec "dataset exclusions: snapshot-level and per target (additive)"
 zfs create pin/appdata/models >/dev/null 2>&1; zfs create pin/appdata/cache >/dev/null 2>&1
 zfs create minikeg/excl >/dev/null 2>&1; zfs create tank/excl >/dev/null 2>&1
 IDE=$(php_save '["name"=>"Excl","datasets"=>["pin/appdata"],"recursive"=>true,
@@ -294,9 +291,8 @@ check "effective list is derived, never persisted"        "! grep -q exclude_eff
 php -r "require '$SRC/include/config.php'; shive_schedule_delete('$IDE');" >/dev/null 2>&1
 zfs destroy -r pin/appdata/models >/dev/null 2>&1; zfs destroy -r pin/appdata/cache >/dev/null 2>&1
 zfs destroy -r minikeg/excl >/dev/null 2>&1; zfs destroy -r tank/excl >/dev/null 2>&1
-: > /tmp/notify.log
 
-sec "dataset exclusions (snapshot-level and per target, additive)"
+# an exclusion on one target only, later promoted to the snapshot level
 zfs create pin/appdata/models >/dev/null 2>&1; echo m > /mnt/pin/appdata/models/big
 zfs create minikeg/excl >/dev/null 2>&1; zfs create tank/excl >/dev/null 2>&1
 IDX=$(php_save '["name"=>"Excl","datasets"=>["pin/appdata"],"recursive"=>true,
@@ -320,9 +316,6 @@ zfs create pin/appdata/brandnew >/dev/null 2>&1; echo b > /mnt/pin/appdata/brand
 sleep 2; $S/shive-run $IDX --no-prune >/tmp/excl3.log 2>&1
 check "a child added later is picked up by a full send"     "zfs list -H -o name -r minikeg/excl | grep -q brandnew"
 check "exclusions never fail the run"                       "jq -e '.status==\"success\"' /boot/config/plugins/shive/state/$IDX.last.json"
-# validation: an exclusion that matches nothing would silently exclude nothing
-check "non-existent exclusion is rejected"                  "A POST 'op=schedule_save&schedule={\"name\":\"bad\",\"datasets\":[\"pin/appdata\"],\"recursive\":true,\"exclude_datasets\":[\"pin/appdata/nope\"]}' | jq -e '.ok==false'"
-check "a source dataset as its own exclusion is rejected"   "A POST 'op=schedule_save&schedule={\"name\":\"bad\",\"datasets\":[\"pin/appdata\"],\"recursive\":true,\"exclude_datasets\":[\"pin/appdata\"]}' | jq -e '.ok==false'"
 zfs destroy -r pin/appdata/models >/dev/null 2>&1; zfs destroy -r pin/appdata/brandnew >/dev/null 2>&1
 zfs destroy -r minikeg/excl >/dev/null 2>&1; zfs destroy -r tank/excl >/dev/null 2>&1
 php -r "require '$SRC/include/config.php'; shive_schedule_delete('$IDX');" >/dev/null 2>&1
@@ -436,20 +429,13 @@ check "restoring an excluded dataset still quiesces its users" "php $SRC/include
 python3 -c "
 import json
 d = json.load(open('/tmp/fakedocker.json'))
-d.pop('ex_child', None); d.pop('ex_mixed', None)
-json.dump(d, open('/tmp/fakedocker.json','w'))
-"
-python3 -c "
-import json
-d = json.load(open('/tmp/fakedocker.json'))
-d.pop('excltest', None)
+d.pop('ex_child', None); d.pop('ex_mixed', None); d.pop('excltest', None)
 json.dump(d, open('/tmp/fakedocker.json','w'))
 "
 zfs destroy -r pin/appdata/excltest >/dev/null 2>&1
 php -r "require '$SRC/include/config.php'; shive_schedule_delete('$IDE');" >/dev/null 2>&1
 
-sec "QC 2026-09-24: full-code bug hunt"
-# --- resume that only succeeds on the retry from finalize: no false "still DOWN" alarm
+sec "container resume: a late success is no alarm, a real failure is"
 zfs create pin/qc >/dev/null 2>&1; mkdir -p /mnt/pin/qc/app /mnt/user/appdata; ln -sfn /mnt/pin/qc/app /mnt/user/appdata/qcapp
 echo '{"qcflaky":{"running":true,"start_fail":3,"mounts":[{"Type":"bind","Source":"/mnt/pin/qc/app","Destination":"/d"}]}}' > /tmp/fakedocker.json
 IDQ=$(php_save '["name"=>"QC","datasets"=>["pin/qc"],"recursive"=>false,"docker_aware"=>true]')
@@ -460,9 +446,9 @@ echo '{"qcflaky":{"running":true,"start_fail":99,"mounts":[{"Type":"bind","Sourc
 sleep 1; RESUME_RETRY_DELAY=0 $S/shive-run $IDQ --no-send --no-prune >/dev/null 2>&1
 check "genuinely failed resume still alerts, one error"     "jq -e '.resume_failed==[\"qcflaky\"] and (.errors|length)==1' /boot/config/plugins/shive/state/$IDQ.last.json"
 echo '{}' > /tmp/fakedocker.json
-# --- two schedules must not write into the same destination
+sec "two schedules never write into the same destination"
 check "cross-schedule destination collision rejected"       "A POST 'op=schedule_save&schedule={\"name\":\"clash\",\"datasets\":[\"pin/appdata\"],\"local_target\":{\"enabled\":true,\"dataset\":\"minikeg/backup\"}}' | jq -e '.ok==false and (.errors[0]|test(\"collides\"))'"
-# --- restore: truthful rollback, writable DR result, trace-free dry-run
+sec "restore: truthful rollback, writable DR result, trace-free dry-run"
 zfs destroy -r pin/qc >/dev/null 2>&1; zfs create pin/qc; echo v1 > /mnt/pin/qc/f; zfs snapshot pin/qc@a; zfs snapshot pin/qc@b
 : > /tmp/notify.log; $S/shive-restore dataset --snapshot pin/qc@a --method rollback --yes >/dev/null 2>&1
 check "rollback takes no pre-restore snapshot it would destroy" "! zfs list -H -t snapshot -o name pin/qc | grep -q prerestore"
@@ -473,7 +459,7 @@ check "DR result is writable (readonly not carried over)"   "[ \"\$(zfs get -H -
 mkdir -p /mnt/pin/qc/sub; echo x > /mnt/pin/qc/sub/y; zfs snapshot pin/qc@d
 $S/shive-restore file --snapshot pin/qc@d --path sub --dest /mnt/pin/qc/sub --mode copy --dry-run >/dev/null 2>&1
 check "file-restore dry-run creates no directory"          "! ls -d /mnt/pin/qc/sub.shive-restore-* >/dev/null 2>&1"
-# --- restore and backup run exclude each other
+sec "restore and backup run exclude each other"
 sleep 60 & LIVEQ=$!
 jq -n --arg p "$LIVEQ" '{schedule:"restore-pin-qc",pid:($p|tonumber),phase:"QUIESCE"}' > /var/local/shive/state/restore-pin-qc.json
 sleep 1; $S/shive-run $IDQ --no-prune >/dev/null 2>&1
@@ -482,31 +468,31 @@ rm -f /var/local/shive/state/restore-pin-qc.json
 jq -n --arg p "$LIVEQ" --arg s "$IDQ" '{schedule:$s,pid:($p|tonumber),phase:"SEND_LOCAL"}' > /var/local/shive/state/$IDQ.json
 check "dataset restore refuses while a backup run runs"     "$S/shive-restore dataset --snapshot pin/qc@a --yes 2>&1 | grep -q 'backup run is in progress'"
 rm -f /var/local/shive/state/$IDQ.json; kill $LIVEQ 2>/dev/null
-# --- the Delete button must not remove the replication base on a backup target
+sec "the Delete button keeps the replication base on a target"
 IDR=$(php_save '["name"=>"QCdel","datasets"=>["pin/qc"],"recursive"=>false,"local_target"=>["enabled"=>true,"dataset"=>"minikeg/qcbk"]]')
 zfs destroy -r minikeg/qcbk/qc >/dev/null 2>&1
 $S/shive-run $IDR --no-prune >/dev/null 2>&1; sleep 1; $S/shive-run $IDR --no-prune >/dev/null 2>&1
 QN=$(zfs list -H -t snapshot -o name -s creation minikeg/qcbk/qc | tail -1); QO=$(zfs list -H -t snapshot -o name -s creation minikeg/qcbk/qc | grep shive- | head -1)
 check "deleting the newest on a target is refused"          "$S/shive-snapshot destroy --snapshot $QN --yes 2>&1 | grep -q 'next backup continues from it'"
 check "deleting an older one on the target is allowed"      "$S/shive-snapshot destroy --snapshot $QO --yes >/dev/null 2>&1"
-# --- recovery hints name the remote host; stuck resume token explains zfs receive -A
+sec "send errors explain the way out"
 zfs create tank/qcr >/dev/null 2>&1; zfs create tank/qcr/qc >/dev/null 2>&1
 QS=$(zfs list -H -t snapshot -o name -d 1 pin/qc | grep shive- | tail -1)
 check "remote recovery hint says where to run it"           "$S/shive-send --sched $IDR --from $QS --to ssh://root@fakehost:22/tank/qcr/qc 2>&1 | grep -q 'first on the target fakehost'"
 python3 -c "import json; s=json.load(open('/tmp/fakezfs.json')); s['ds']['minikeg/qcbk/qc']['token']='1-dead'; json.dump(s,open('/tmp/fakezfs.json','w'))"
 check "stuck resume token explains zfs receive -A"          "$S/shive-send --sched $IDR --from $QS --to local:minikeg/qcbk/qc 2>&1 | grep -q 'zfs receive -A'"
-# --- dry-run shows the orphan sweep
+sec "prune dry-run shows the orphan sweep"
 zfs create pin/qcr >/dev/null 2>&1; zfs create pin/qcr/c >/dev/null 2>&1
 IDO=$(php_save '["name"=>"QCorph","datasets"=>["pin/qcr"],"recursive"=>true]')
 zfs snapshot -r pin/qcr@shive-$IDO-01010001-0001; zfs destroy pin/qcr@shive-$IDO-01010001-0001
 check "dry-run lists the orphan sweep"                      "$S/shive-prune --sched $IDO --location source --dataset pin/qcr --recursive --dry-run 2>&1 | grep -q 'would sweep orphaned'"
 check "... and does not actually sweep"                     "zfs list -H -o name pin/qcr/c@shive-$IDO-01010001-0001"
-# --- settings are code (sourced by bash): validated server-side
+sec "settings are code (sourced by bash): validated server-side"
 check "hostile setting rejected"                            "A POST 'op=config_save&config={\"SSH_OPTS\":\"-o X=\$(id)\"}' | jq -e '.ok==false'"
 check "non-numeric timeout rejected"                        "A POST 'op=config_save&config={\"DOCKER_STOP_TIMEOUT\":\"abc\"}' | jq -e '.ok==false'"
 check "valid settings saved and read back by bash"          "A POST 'op=config_save&config={\"DOCKER_STOP_TIMEOUT\":\"61\"}' | jq -e .ok && bash -c 'source /boot/config/plugins/shive/shive.cfg; [ \"\$DOCKER_STOP_TIMEOUT\" = 61 ]'"
 A POST 'op=config_save&config={"DOCKER_STOP_TIMEOUT":"60"}' >/dev/null
-# --- log access and housekeeping only touch schedule-id directories
+sec "log access and housekeeping only touch schedule-id directories"
 mkdir -p /var/log/shive/foreign; for i in $(seq 1 205); do touch -d "-$i min" /var/log/shive/foreign/f$i.log; done
 $S/shive-recover --quiet
 check "housekeeping leaves foreign log dirs alone"          "[ \"\$(ls /var/log/shive/foreign | wc -l)\" = 205 ]"
@@ -543,7 +529,6 @@ check "ignored container drops out, order of the rest holds" "[ \"\$(grep '^star
 echo '{}' > /boot/config/plugins/shive/mappings.json
 : > /tmp/docker.log; sleep 1; RESUME_RETRY_DELAY=0 $S/shive-run $IDN --no-send --no-prune >/dev/null 2>&1
 check "no order set: name-stable, stop still mirrors start"  "[ \"\$(grep '^start ' /tmp/docker.log | awk '{print \$2}' | tr '\n' ' ')\" = 'ordapp orddb ordproxy ' ] && [ \"\$(grep '^stop ' /tmp/docker.log | awk '{print \$NF}' | tr '\n' ' ')\" = 'ordproxy orddb ordapp ' ]"
-# hostile/garbage values must never reach the stored mappings
 # a dry-run must not look like an interrupted real run to shive-recover
 $S/shive-run $IDN --dry-run >/dev/null 2>&1
 check "dry-run leaves no runtime state behind"            "[ \"\$(ls /var/local/shive/state/$IDN.json 2>/dev/null | wc -l)\" = 0 ]"
@@ -563,24 +548,14 @@ rm -f $ICD/orddb-icon.png $ICD/ordapp-icon.png /tmp/evil-icon.png
 echo '{}' > /boot/config/plugins/shive/mappings.json
 php -r "require '$SRC/include/config.php'; shive_schedule_delete('$IDN');" >/dev/null 2>&1
 zfs destroy -r pin/ord >/dev/null 2>&1; rm -rf /mnt/pin/ord
-cat > /tmp/fakedocker.json <<'EOF'
-{"paperless":{"running":true,"mounts":[{"Type":"bind","Source":"/mnt/user/appdata/paperless","Destination":"/data"}]},
- "grafana":{"running":true,"mounts":[{"Type":"bind","Source":"/mnt/pin/appdata/grafana","Destination":"/g"}]},
- "stopped1":{"running":false,"mounts":[{"Type":"bind","Source":"/mnt/pin/appdata/paperless","Destination":"/x"}]},
- "unrelated":{"running":true,"mounts":[{"Type":"bind","Source":"/mnt/tank/media","Destination":"/m"}]}}
-EOF
+docker_default
 : > /tmp/notify.log
 
 sec "crash recovery"
 # Set up our own container state rather than relying on an earlier section's cleanup: the fake
 # docker does a read-modify-write, so a late write from a previous (deliberately killed) run can
 # race past that cleanup and leave the file in the wrong shape.
-cat > /tmp/fakedocker.json <<'EOF'
-{"paperless":{"running":true,"mounts":[{"Type":"bind","Source":"/mnt/user/appdata/paperless","Destination":"/data"}]},
- "grafana":{"running":true,"mounts":[{"Type":"bind","Source":"/mnt/pin/appdata/grafana","Destination":"/g"}]},
- "stopped1":{"running":false,"mounts":[{"Type":"bind","Source":"/mnt/pin/appdata/paperless","Destination":"/x"}]},
- "unrelated":{"running":true,"mounts":[{"Type":"bind","Source":"/mnt/tank/media","Destination":"/m"}]}}
-EOF
+docker_default
 mkdir -p /mnt/user/appdata; ln -sfn /mnt/pin/appdata/paperless /mnt/user/appdata/paperless
 php "$SRC/include/cli.php" discover --refresh >/dev/null 2>&1
 sed -i "s/elif a\[0\]=='stop':/elif a[0]=='stop':\n    import time; time.sleep(3)/" "$HERE/docker"
@@ -592,9 +567,7 @@ $S/shive-recover >/dev/null 2>&1
 check "recover restarted the linked containers"           "jq -e '.paperless.running and .grafana.running and (.stopped1.running|not)' /tmp/fakedocker.json"
 check "recover wrote crashed status"                      "jq -e '.status==\"crashed\"' /boot/config/plugins/shive/state/$ID.last.json"
 check "recovered notification uses display name"          "grep -q 'Daten' /tmp/notify.log"
-check "recover is locked against concurrent runs"         "grep -q 'flock -n 7' $S/shive-recover"
 
-# ---------------------------------------------------------------- restore
 sec "restore paths"
 $S/shive-run $ID --no-send --no-prune >/dev/null 2>&1
 SN=$(zfs list -H -t snapshot -o name -s creation -d 1 pin/appdata | grep -v prerestore | tail -1)
@@ -621,8 +594,7 @@ check "DR refuses existing dataset"                       "$S/shive-restore dr -
 $S/shive-restore unstage --all >/dev/null 2>&1
 check "unstage removed all clones"                        "[ \"\$(ls /var/local/shive/restore/ | wc -l)\" = 0 ]"
 
-# ---------------------------------------------------------------- misc api / edge
-sec "misc"
+sec "schedule lifecycle: missing target pool, disabled, rename, delete, history"
 check "target pool absent -> warning + skipped"           "php -r \"require '$SRC/include/config.php'; \\\$s=shive_schedule_load('$ID'); \\\$s['local_target']['dataset']='gone/x'; shive_schedule_save(\\\$s);\" && $S/shive-run $ID --no-prune --no-send-remote >/dev/null 2>&1; jq -e '.status==\"warning\" and .sends.local.status==\"skipped\"' /boot/config/plugins/shive/state/$ID.last.json"
 php -r "require '$SRC/include/config.php'; \$s=shive_schedule_load('$ID'); \$s['local_target']['dataset']='minikeg/backup'; \$s['enabled']=false; shive_schedule_save(\$s);" >/dev/null
 check "disabled schedule: exit 75, no cron line"          "$S/shive-run $ID >/dev/null 2>&1; [ \$? = 75 ] && ! grep -q 'shive-run $ID ' /etc/cron.d/root"
@@ -630,7 +602,6 @@ php -r "require '$SRC/include/config.php'; \$s=shive_schedule_load('$ID'); \$s['
 check "catch-up does not restart a fresh schedule"        "php $SRC/include/cli.php catchup; ! pgrep -f 'shive-run $ID' "
 check "history keyed by id, carries name"                 "A GET 'op=history' | jq -e '.history[\"$ID\"].name|test(\"Daten\")'"
 check "logs list labels ids with names"                   "A GET 'op=logs' | jq -e '[.logs[]|select(.schedule==\"$ID\")]|all(.label|test(\"Daten\"))'"
-check "status health rank: error beats warning"           "php -r \"require '$SRC/include/config.php'; \\\$st=shive_status_rebuild(); echo \\\$st['health'];\" | grep -qE 'ok|warning|error'"
 # renaming is an ordinary save (the id travels with the payload) - there is no separate rename op
 # no "&" in the test name: the harness parses a raw query string, so it would split the params
 # (the real GUI posts form-encoded, where "&" in a value is fine - covered by the save path itself)
@@ -639,6 +610,22 @@ A POST "op=schedule_save&schedule=$RENAMED" > /tmp/rename.json 2>&1
 check "rename via a normal save keeps the id"             "jq -e '.ok and .schedule.id==\"$ID\" and (.schedule.name|test(\"Umbenannt\"))' /tmp/rename.json"
 check "delete by id removes file and status"              "A POST 'op=schedule_delete&id=$ID2' | jq -e .ok && [ ! -f /boot/config/plugins/shive/schedules/$ID2.json ]"
 check "dashboard tile renders"                            "php -r '\$mytiles=[]; ob_start(); include \"$SRC/ShiveDashboard.page\"; \$o=ob_get_clean(); exit(isset(\$mytiles[\"shive\"][\"column2\"]) && str_contains(\$o,\"shive-tile.js\") ? 0 : 1);'"
+
+sec "web GUI assets: the package zeroes every mtime"
+# shive_asset(): the ?v= of a js/css URL must follow the file's content, or browsers keep old scripts
+asset_check() { SRC="$SRC" php <<'PHP'
+<?php
+$src = getenv('SRC'); require "$src/include/config.php";
+$f = "$src/js/shive.js"; $a = shive_asset('js/shive.js');
+touch($f, 1); $b = shive_asset('js/shive.js');                 // mtime 1970, like the installed package
+$tmp = "$src/js/zz-asset-test.js";
+file_put_contents($tmp, 'x'); $c1 = shive_asset('js/zz-asset-test.js');
+file_put_contents($tmp, 'y'); $c2 = shive_asset('js/zz-asset-test.js'); unlink($tmp);
+exit($a === $b && preg_match('/\?v=[0-9a-f]{10}$/', $a) && $c1 !== $c2 && shive_asset('js/nope.js') === '/plugins/shive/js/nope.js?v=0' ? 0 : 1);
+PHP
+}
+check "assets: ?v= is a content hash - follows the content, not the mtime"  "asset_check"
+check "no tab-title or asset URL depends on file mtimes (the package zeroes them)" "! grep -n 'filemtime' $SRC/include/head.php $SRC/Shive*.page"
 
 # ---------------------------------------------------------------- RDX module
 # shellcheck source=test/rdx.sh

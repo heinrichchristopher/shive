@@ -13,6 +13,14 @@ var ShiveRDX = (function () {
 
   /* ---------------------------------------------------------------- helpers */
   var err = U.errOf;
+  /* A refused passphrase (HTTP 409 from the keys/init scripts) is a typing error, not a failure: say so in
+     the dialog itself, keep it open and give the button back so the person can type it again. */
+  function passFail(panel, ok, label, input, x) {
+    if (!x || x.status !== 409) { $(panel).empty(); toast(err(x), false); return; }
+    $(panel).find('.pass-err').remove();
+    $(panel).find('.shive-panel').append('<p class="shive-err pass-err"><i class="fa fa-exclamation-triangle"></i> ' + esc(t('Wrong passphrase - please check what you typed')) + '</p>');
+    $(ok).removeClass('busy').text(label); $(input).val('').focus();
+  }
   function day(d) { return d ? new Date(d * 1000).toLocaleDateString() : '–'; }
   var LV = { green: 'ok', yellow: 'warn', red: 'err' };
   function light(l, title) { return '<span class="shive-light shive-light-' + (LV[l] || 'off') + '" title="' + esc(title || l) + '"></span>'; }
@@ -39,16 +47,16 @@ var ShiveRDX = (function () {
   var rdx = {
     init: function () { refresh(); Shive.prog.watch(function () { if ($('#shive-rdx').is(':visible') && !$('#rdx-wizard:visible, #rdx-share-form:visible, #rdx-assign:visible').length) refresh(); }); setInterval(function () { if ($('#shive-rdx').is(':visible') && !$('#rdx-wizard:visible, #rdx-share-form:visible, #rdx-assign:visible, .shive-menu.open, #rdx-settings[open]').length) refresh(); }, 15000); },
     render: function () {
-      var ks = M.keystore, run = M.running;
+      var ks = M.keystore, run = M.running, sh = (M.cartridges || []).filter(function (c) { return c.wipe === 'running'; })[0];
       var chip = function (cls, k, v, js) { return '<span class="shive-chip is-' + cls + '"' + (js ? ' onclick="' + js + '" title="' + esc(t('click to change')) + '"' : '') + '><span class="shive-chip-k">' + esc(k) + '</span> ' + v + '</span>'; };
       var h = '<div class="shive-chips">' +
         chip(M.enabled ? 'ok' : 'off', t('Automatic backup'), esc(M.enabled ? t('enabled') : t('disabled')), 'ShiveRDX.rdx.enable(' + (M.enabled ? 0 : 1) + ')') +
         chip(M.dock.connected ? 'ok' : (M.dock.byid ? 'err' : 'off'), t('Dock'), esc(M.dock.byid ? (M.dock.connected ? t('connected') : t('not connected')) : t('not registered'))) +
         chip(LV[ks.level] || 'off', t('Key store'), light(ks.level) + ' ' + esc(ks.path ? t(KS[ks.level]) : t('not set up'))) +
-        chip(run ? 'run' : 'off', t('Now'), run ? esc(label(run.cartridge) + ': ' + phase(run.phase)) : esc(t('idle'))) + '</div>' +
+        chip(run || sh ? 'run' : 'off', t('Now'), run ? esc(label(run.cartridge) + ': ' + phase(run.phase)) : sh ? esc(sh.label + ': ' + phase('shred')) : esc(t('idle'))) + '</div>' +
         '<div class="shive-chips-act">' + ico('refresh', t('Refresh'), 'ShiveRDX.rdx.refresh()') + btn(t('Start backup'), 'ShiveRDX.rdx.run()', 'play') + btn(t('Cancel and eject'), 'ShiveRDX.rdx.eject()', 'eject') + '</div>';
       $('#rdx-bar').html(h);
-      rdx.renderSetup(); rdx.renderAttention(); rdx.renderCarts(); shares.render(); settings.render();
+      rdx.renderSetup(); rdx.renderAttention(); rdx.renderCarts(); rdx.renderRetired(); shares.render(); settings.render();
     },
     refresh: function () { refresh(); },
     renderSetup: function () {
@@ -145,15 +153,48 @@ var ShiveRDX = (function () {
     },
     retire: function (id) {
       var c = cartById(id);
-      $('#rdx-wizard').html('<h3>' + esc(t('Retire %s', c.label)) + '</h3><p>' + esc(t('The cartridge leaves every set, its key file and header backup are deleted - afterwards only its passphrase opens it. Its directories go to the remaining cartridges of each set on their next backup. A share that would be left without any cartridge must get another one first.')) + '</p>' +
-        form([row(t('Also erase it'), '<label><input type="checkbox" id="ret-wipe"> ' + esc(t('wipe the cartridge (it must be in the dock)')) + '</label>'),
+      $('#rdx-wizard').html('<h3>' + esc(t('Retire %s', c.label)) + '</h3><p>' + esc(t('The cartridge leaves every set and its key file and header backup are deleted. Its directories go to the remaining cartridges of each set on their next backup. A share that would be left without any cartridge must get another one first.')) + '</p>' +
+        form([row(t('The data on it'),
+                '<label class="shive-check"><input type="radio" name="ret-wipe" value="" checked> ' + esc(t('keep it - the passphrase still opens the cartridge')) + '</label><br>' +
+                '<label class="shive-check"><input type="radio" name="ret-wipe" value="quick"> ' + esc(t('make it unreadable - erases the encryption header, a few seconds (the cartridge must be in the dock)')) + '</label><br>' +
+                '<label class="shive-check"><input type="radio" name="ret-wipe" value="shred"> ' + esc(t('overwrite everything - in the background, about %s (the cartridge must be in the dock)', U.dur(c.capacity * 2 / 1e8))) + '</label>' +
+                '<div class="shive-hint">' + esc(t('Overwriting is thorough on hard disks; flash media (SSD, USB sticks) keep spare cells that no overwrite reaches.')) + '</div>'),
               row(t('Type the label'), '<input type="text" id="ret-confirm" placeholder="' + esc(c.label) + '" autocomplete="off">', t('to confirm'))]) +
         actions(btn(t('Retire'), 'ShiveRDX.rdx.retireGo(\'' + esc(id) + '\')', 'archive', 'danger') + btn(t('Cancel'), 'ShiveRDX.wiz.close()'))).show();
     },
     retireGo: function (id) {
-      var conf = $('#ret-confirm').val(), wipe = $('#ret-wipe').is(':checked') ? 1 : 0;
-      busy('#rdx-wizard', t('retiring…'));
-      post('rdx_cart_retire', { cartridge: id, confirm: conf, wipe: wipe }).done(function () { close('#rdx-wizard'); done(t('Cartridge retired')); }).fail(function (x) { close('#rdx-wizard'); toast(err(x), false); });
+      var conf = $('#ret-confirm').val(), wipe = $('input[name=ret-wipe]:checked').val() || '';
+      busy('#rdx-wizard', wipe === 'shred' ? t('retiring and starting the overwrite…') : t('retiring…'));
+      post('rdx_cart_retire', { cartridge: id, confirm: conf, wipe: wipe }).done(function () { close('#rdx-wizard'); done(wipe === 'shred' ? t('Cartridge retired - overwriting it in the background') : t('Cartridge retired')); }).fail(function (x) { close('#rdx-wizard'); toast(err(x), false); });
+    },
+    // retired cartridges: what became of their data, and the overwrite job
+    renderRetired: function () {
+      var rows = (M.cartridges || []).filter(function (c) { return c.state === 'retired'; });
+      var WIPE = { '': N('data kept - its passphrase still opens it'), quick: N('erased - the encryption header is gone, the data cannot be read'), incomplete: N('the overwrite did not finish'), full: N('overwritten completely') };
+      $('#rdx-retired').html(rows.length ? '<div class="shive-section"><div class="shive-section-head"><h3><i class="fa fa-archive"></i> ' + esc(t('Retired cartridges')) + ' <span class="shive-hint">' + rows.length + '</span></h3></div>' +
+        '<table class="shive-table shive-compact"><tbody>' + rows.map(function (c) {
+          var w = c.wipe || '', act = '';
+          if (w === 'running') act = btn(t('Cancel'), 'ShiveRDX.rdx.shredCancel()', 'times');
+          else if (w !== 'full') act = btn(w === 'incomplete' ? t('Overwrite again…') : t('Overwrite completely…'), 'ShiveRDX.rdx.shredForm(\'' + esc(c.id) + '\')', 'eraser');
+          return '<tr><td><b>' + esc(c.label) + '</b> <span class="shive-mono shive-hint">#' + esc(c.id) + '</span></td><td class="shive-hint">' + esc(t('retired %s', ago(c.retired))) + '</td>' +
+            '<td>' + (w === 'running' ? '<div data-prog-for="rdx:' + esc(c.id) + '"></div>' : '<span class="' + (w === 'incomplete' ? 'shive-warn' : '') + '">' + esc(t(WIPE[w] || WIPE[''])) + '</span>') + '</td><td class="shive-nowrap">' + act + '</td></tr>';
+        }).join('') + '</tbody></table></div>' : '');
+      Shive.prog.fill();
+    },
+    shredForm: function (id) {
+      var c = cartById(id);
+      $('#rdx-wizard').html('<h3>' + esc(t('Overwrite %s completely', c.label)) + '</h3>' +
+        '<p>' + esc(t('Everything on the cartridge in the dock is overwritten (two passes: random data, then zeros). This takes about %s; the dock is busy meanwhile, and Shive ejects the cartridge when it is done.', U.dur(c.capacity * 2 / 1e8))) + '</p>' +
+        '<p class="shive-hint">' + esc(t('Only the registered dock is ever written to, and only if the cartridge in it has the capacity of this one. If the medium is changed meanwhile, the job stops at once.')) + '</p>' +
+        form([row(t('Type the label'), '<input type="text" id="ret-confirm" placeholder="' + esc(c.label) + '" autocomplete="off">', t('to confirm'))]) +
+        actions(btn(t('Overwrite'), 'ShiveRDX.rdx.shredGo(\'' + esc(id) + '\')', 'eraser', 'danger') + btn(t('Cancel'), 'ShiveRDX.wiz.close()'))).show();
+    },
+    shredGo: function (id) {
+      busy('#rdx-wizard', t('checking the cartridge and starting…'));
+      post('rdx_shred_start', { cartridge: id, confirm: $('#ret-confirm').val() }).done(function () { close('#rdx-wizard'); done(t('Overwriting in the background')); }).fail(function (x) { close('#rdx-wizard'); toast(err(x), false); });
+    },
+    shredCancel: function () {
+      U.confirm(t('Stop the overwrite?'), t('The cartridge will be half overwritten and unusable. You can start the overwrite again later.'), function () { postThen('rdx_shred_cancel', {}, t('Stopping…')); }, t('Stop'));
     }
   };
 
@@ -208,6 +249,8 @@ var ShiveRDX = (function () {
     step2: function () {
       var lbl = $('#wz-label').val().trim(), s = wiz.st;
       if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,46}$/.test(lbl)) { toast(t('Label: 1-47 characters, letters, digits and . _ -'), false); return; }
+      var same = active().filter(function (c) { return c.label.toLowerCase() === lbl.toLowerCase(); })[0];   // the label is what a person tells cartridges apart by
+      if (same) { toast(t('The label "%s" is already used by the cartridge [%s] - choose another one', same.label, same.id), false); return; }
       s.label = lbl; s.profile = $('#wz-prof').val(); if (!s.pass) s.pass = $('#wz-pass').val();
       if (!s.pass) { toast(t('The passphrase of the profile is needed'), false); return; }
       s.shares = $('.wz-share:checked').map(function () { return M.shares[+this.value].key; }).get();
@@ -237,7 +280,11 @@ var ShiveRDX = (function () {
             '<p class="shive-hint">' + esc(t('Keep a copy of the header backup away from the server. It is useless without the passphrase, but it can repair a damaged cartridge.')) + '</p>' +
             actions(btn(t('Download header backup'), 'ShiveRDX.cart.header(\'' + esc(r.id) + '\')', 'download') + '<label class="shive-check"><input type="checkbox" id="wz-first" checked> ' + esc(t('start the first backup now')) + '</label>' + btn(t('Done'), 'ShiveRDX.wiz.finish()', 'check'))).show();
           refresh();
-        }).fail(function (x) { s.pass = null; $('#rdx-wizard').html('<p class="shive-err">' + esc(err(x)) + '</p><p class="shive-hint">' + esc(t('Nothing was registered; whatever was done on the cartridge was rolled back.')) + '</p>' + actions(btn(t('Close'), 'ShiveRDX.wiz.close()'))); });
+        }).fail(function (x) {
+          s.pass = null;
+          if (x.status === 409) { $('#rdx-wizard').html('<p class="shive-err"><i class="fa fa-exclamation-triangle"></i> ' + esc(t('Wrong passphrase - please check what you typed')) + '</p><p class="shive-hint">' + esc(t('Nothing was changed on the cartridge.')) + '</p>' + actions(btn(t('Back'), 'ShiveRDX.wiz.step1()') + btn(t('Cancel'), 'ShiveRDX.wiz.close()'))); return; }
+          $('#rdx-wizard').html('<p class="shive-err">' + esc(err(x)) + '</p><p class="shive-hint">' + esc(t('Nothing was registered; whatever was done on the cartridge was rolled back.')) + '</p>' + actions(btn(t('Close'), 'ShiveRDX.wiz.close()')));
+        });
     },
     finish: function () { var first = $('#wz-first').is(':checked'); wiz.close(); if (first) rdx.run(); else refresh(); }
   };
@@ -378,15 +425,16 @@ var ShiveRDX = (function () {
         actions(btn(t('OK'), '', 'check', 'pf-ask-ok') + btn(t('Cancel'), '', '', 'pf-ask-no')) + '</div>');
       $('.pf-ask-no').on('click', function () { $('#kr-profile-panel').empty(); });
       $('.pf-ask-ok').on('click', function () { $(this).addClass('busy').text(t('checking…')); cb($('#pf-ask').val()); });
+      $('#pf-ask').focus().on('keydown', function (e) { if (e.which === 13) $('.pf-ask-ok').click(); });
     },
     verify: function (id) {
       prof.ask(t('Verify the passphrase of %s', prof.byId(id).name), t('It is checked against the profile\'s verifier and not stored.'), function (v) {
-        post('rdx_profile_verify', { profile: id, passphrase: v }).done(function () { $('#kr-profile-panel').empty(); done(t('Correct')); }).fail(function (x) { $('#kr-profile-panel').empty(); toast(x.status === 409 ? t('That is not the passphrase of this profile') : err(x), false); });
+        post('rdx_profile_verify', { profile: id, passphrase: v }).done(function () { $('#kr-profile-panel').empty(); done(t('Correct')); }).fail(function (x) { passFail('#kr-profile-panel', '.pf-ask-ok', t('OK'), '#pf-ask', x); });
       });
     },
     reopen: function (id) {
       prof.ask(t('Reopen the rotation window'), t('Type the current (new) passphrase of "%s".', prof.byId(id).name), function (v) {
-        post('rdx_rotate_window', { profile: id, passphrase: v }).done(function () { $('#kr-profile-panel').empty(); done(t('Rotation window open')); }).fail(function (x) { $('#kr-profile-panel').empty(); toast(x.status === 409 ? t('That is not the current passphrase') : err(x), false); });
+        post('rdx_rotate_window', { profile: id, passphrase: v }).done(function () { $('#kr-profile-panel').empty(); done(t('Rotation window open')); }).fail(function (x) { passFail('#kr-profile-panel', '.pf-ask-ok', t('OK'), '#pf-ask', x); });
       });
     },
     closeWindow: function (id) { postThen('rdx_rotate_cancel', { profile: id }, t('Rotation window closed')); },
@@ -426,7 +474,7 @@ var ShiveRDX = (function () {
         $(this).addClass('busy').text(t('working…'));
         post('rdx_cart_action', { action: action, cartridge: id, profile: $('#ca-prof').val() || '', passphrase: need ? $('#ca-pass').val() : '' })
           .done(function () { $('#kr-cart-panel').empty(); done(action === 'verify' ? t('The passphrase opens %s', c.label) : t('Done')); })
-          .fail(function (x) { $('#kr-cart-panel').empty(); toast(x.status === 409 ? t('That passphrase does not fit') : err(x), false); });
+          .fail(function (x) { passFail('#kr-cart-panel', '.ca-ok', t('Go'), '#ca-pass', x); });
       });
     }
   };
@@ -453,7 +501,8 @@ var ShiveRDX = (function () {
       var h = '<div class="shive-section-head"><h3><i class="fa fa-shield"></i> ' + esc(t('Key store')) + '</h3>' + (ks.path ? btn(t('Move…'), 'ShiveRDX.kr.storeForm()', 'exchange') : '') + '</div>';
       if (ks.path) {
         h += '<div class="shive-store">' + light(ks.level) + ' <span class="shive-mono">' + esc(ks.path) + '</span> <span class="shive-hint">' + esc(t(KS_LONG[ks.level])) + '</span></div>' +
-          '<ul class="shive-checks">' + (ks.checks || []).map(function (c) { return '<li>' + light(c.level) + ' ' + esc(c.msg) + '</li>'; }).join('') + '</ul>';
+          '<ul class="shive-checks">' + (ks.checks || []).map(function (c) { return '<li>' + light(c.level) + ' ' + esc(c.msg) + '</li>'; }).join('') + '</ul>' +
+          ((ks.orphans || []).length ? '<p class="shive-warn"><i class="fa fa-exclamation-triangle"></i> ' + esc(t('Files in the key store that belong to no cartridge any more: %d (%s). They open nothing, but they are secrets.', ks.orphans.length, ks.orphans.join(', '))) + ' ' + btn(t('Delete them'), 'ShiveRDX.kr.orphans()', 'trash') + '</p>' : '');
       } else {
         h += '<p>' + esc(t('No key store yet. It holds the key files that let Shive open cartridges without you, the verifiers of the profiles and the header backups.')) + '</p>';
       }
@@ -492,6 +541,11 @@ var ShiveRDX = (function () {
       }).join('') : '<tr><td colspan="6" class="shive-hint">' + esc(t('No cartridges yet.')) + '</td></tr>');
     },
     storeForm: function () { $('#ks-form').toggle(); },
+    orphans: function () {
+      U.confirm(t('Delete the files that belong to no cartridge?'), t('Key files and header backups of cartridges that are not registered any more. Do this only when you will not take those cartridges back (for example after losing the configuration, their key files would be the way back).'), function () {
+        postThen('rdx_orphans_delete', {}, t('Deleted'));
+      }, t('Delete'));
+    },
     store: function (move) {
       var pool = $('#ks-pool').val().trim(), dir = $('#ks-dir').val().trim();
       if (!pool && !dir) { toast(t('Give a pool or a folder'), false); return; }

@@ -37,6 +37,8 @@ LOST=0; WD_PID=""; SCRUB_PID=""
 # shellcheck disable=SC2206
 [ -n "${SHIVE_RDX_RSYNC_OPTS:-}" ] && EXTRA_RSYNC=($SHIVE_RDX_RSYNC_OPTS)
 
+# a duration for people: no seconds-exact claims ("under 1 min", "7 min", "1 h 15 min")
+dur_text() { local s="${1:-0}"; if [ "$s" -lt 60 ]; then echo "under 1 min"; else local m=$(( (s + 30) / 60 )); if [ $m -lt 60 ]; then echo "$m min"; else echo "$(( m / 60 )) h $(( m % 60 )) min"; fi; fi; }
 human() { awk -v b="${1:-0}" 'BEGIN{split("B KB MB GB TB",u); i=1; while (b>=1000 && i<5) {b/=1000; i++} printf (i==1?"%d %s":"%.1f %s"), b, u[i]}'; }
 enc() { printf '%s' "$1" | sed 's#/#%2F#g'; }
 
@@ -194,7 +196,7 @@ active() { jq -c "$@" "$RUN/active.json" > "$RUN/active.tmp" && mv "$RUN/active.
 share_report() { REPORT=$(jq -c --arg k "$1" --argjson v "$2" '.[$k] = ((.[$k] // {}) + $v)' <<<"$REPORT"); }
 
 finalize() {
-  local text pct="" ej="" hints=""
+  local text pct="" hints=""
   trap - EXIT TERM INT USR2
   [ -n "$WD_PID" ] && { kill "$WD_PID" 2>/dev/null; WD_PID=""; }
   [ -n "$SCRUB_PID" ] && { kill "$SCRUB_PID" 2>/dev/null; SCRUB_PID=""; }
@@ -214,7 +216,10 @@ finalize() {
     if [ $ERRORS -gt 0 ]; then STATUS=error; elif [ $BRAKED -gt 0 ]; then STATUS=brake
     elif [ $NOSPACE -gt 0 ]; then STATUS=nospace; elif [ $WARNINGS -gt 0 ]; then STATUS=warning; else STATUS=ok; fi
   fi
-  if [ -n "$CID" ] && [ "$STATUS" != idle ] && [ "$STATUS" != unknown ] && [ "$STATUS" != array-stopped ]; then
+  # Only a run that opened (or tried to open) the cartridge counts: a skipped insertion (keyring open,
+  # restore mode, a keyring action) or a retired cartridge would otherwise bring the next scrub
+  # forward and count as a backup run.
+  if [ -n "$CID" ] && ! [[ "$STATUS" =~ ^(idle|unknown|array-stopped|skipped|retired)$ ]]; then
     jq -nc --arg id "$CID" --argjson ok "$([ "$STATUS" = ok ] || [ "$STATUS" = warning ] && echo true || echo false)" \
       --arg u "${USED:-}" --arg f "${FREE:-}" --argjson sc "$SCRUBBED" --argjson sh "$SHARES_DONE" --argjson d "$DESTROYED" \
       '{id:$id, success:$ok, scrubbed:($sc==1), shares:$sh, destroyed:$d} + (if $u != "" then {used:($u|tonumber), free:($f|tonumber)} else {} end)' \
@@ -235,7 +240,7 @@ finalize() {
     idle) ;;
     ok|warning)
       # one fact per line: how much was written, how full the cartridge is, whether it was ejected
-      text="$(human "$BYTES_WRITTEN") written in $(( ($(date +%s) - START + 59) / 60 )) min."$'\n'"Cartridge ${pct:-?} full."
+      text="$(human "$BYTES_WRITTEN") written."$'\n'"Duration: $(dur_text $(( $(date +%s) - START )))."$'\n'"Cartridge ${pct:-?} full."
       if [ $EJECTED = 1 ]; then text="$text"$'\n'"The cartridge was ejected."; else text="$text"$'\n'"The cartridge was not ejected."; fi
       [ "$STATUS" = warning ] && text="$text"$'\n'"$(jq -r '[.[]|select(.level=="warning")|.text]|join("\n")' <<<"$MSGS")"
       hints=$(set_hints); [ -n "$hints" ] && text="$text"$'\n'"$hints"
@@ -263,7 +268,9 @@ set_hints() {
     .cartridges as $m | [ $m.shares[] | select(.cartridges|index($c)) | .cartridges[] | select(. != $c) ] | unique
     | map($m.cartridges[.] | select(.state=="active"))
     | map(if .last_success == 0 then "\(.label) has no backup yet - please insert it next."
-          else "\(.label): last backup \(((now - .last_success)/86400)|floor) days ago." end) | join("\n")'
+          else (((now - .last_success)/86400)|floor) as $d
+          | if $d < 1 then "\(.label): last backup today." elif $d == 1 then "\(.label): last backup yesterday."
+            else "\(.label): last backup \($d) days ago." end end) | join("\n")'
 }
 
 newest_snapshot() {   # <dataset> <tag-prefix>...: newest snapshot of a dataset named <prefix>DDMMYYYY-HHMM
@@ -503,6 +510,8 @@ cmd_run() {
   for ((i = 0; i < 20; i++)); do
     [ "$(lsblk -bdno SIZE "$DEV" 2>/dev/null | head -1)" -gt 0 ] 2>/dev/null || break
     [ -e "$DEV-part2" ] && break
+    # a blank cartridge has no partition table at all - after a few seconds there is nothing left to wait for
+    [ $i -ge 3 ] && [ -z "$(blkid -p -o export "$DEV" 2>/dev/null | sed -n 's/^PTTYPE=//p')" ] && break
     udevadm settle -t 2 2>/dev/null; sleep 1
   done
   insp=$(rdx_inspect)

@@ -22,6 +22,7 @@
 #   cart-verify   --cartridge <id>       stdin: passphrase -> tested against the cartridge
 #   cart-keyfile  --cartridge <id>       stdin: cartridge passphrase -> new key file (emergency)
 #   cart-header   --cartridge <id>       renew the header backup
+#   orphans-delete                       delete the key files / header backups of no active cartridge
 set -uo pipefail
 source "$(dirname "$0")/lib/common.sh"
 source "$(dirname "$0")/lib/rdx.sh"
@@ -261,13 +262,13 @@ cmd_profile_verify() {
     echo '{"ok":true}'
   else
     rdx_forget; rdx_audit verify profile="$PROFILE" result=mismatch
-    echo '{"ok":false}'; exit 2
+    echo "wrong passphrase for this profile" >&2; echo '{"ok":false}'; exit 2
   fi
 }
 cmd_rotate_window() {
   store_ok; need_profile
   rdx_read_secret || die "passphrase expected on stdin"
-  rdx_pass_test "$RDX_KEYSTORE/verifiers/$PROFILE.luks" || { rdx_forget; echo "that is not the current passphrase of this profile" >&2; exit 2; }
+  rdx_pass_test "$RDX_KEYSTORE/verifiers/$PROFILE.luks" || { rdx_forget; echo "wrong passphrase for this profile" >&2; exit 2; }
   local until; until=$(rdx_rotation_put "$PROFILE"); rdx_forget
   rdx_audit rotate-window profile="$PROFILE"
   jq -nc --arg p "$PROFILE" --argjson u "$until" '{profile:$p, window_until:$u}'
@@ -299,7 +300,7 @@ cmd_cart_reprofile() {
   local gen old new rc epoch
   [ "$(jq -r .profile <<<"$RDX_CART")" != "$PROFILE" ] || die "the cartridge already belongs to this profile"
   rdx_read_secret || die "passphrase of the target profile expected on stdin"
-  rdx_pass_test "$RDX_KEYSTORE/verifiers/$PROFILE.luks" || { rdx_forget; echo "that is not the passphrase of the target profile" >&2; exit 2; }
+  rdx_pass_test "$RDX_KEYSTORE/verifiers/$PROFILE.luks" || { rdx_forget; echo "wrong passphrase for the target profile" >&2; exit 2; }
   gen=$(profile_json | jq -r .generation); old=$(jq -r .passphrase_slot <<<"$RDX_CART")
   new=$(rdx_set_passphrase "$RDX_DEV" "$RDX_KEY" "$old"); rc=$?; rdx_forget
   [ -n "$new" ] || die "could not add the passphrase - the cartridge is unchanged"
@@ -323,13 +324,13 @@ cmd_cart_verify() {
     echo '{"ok":true}'
   else
     rdx_forget; rdx_audit cart-verify cartridge="$CART" result=mismatch
-    echo '{"ok":false}'; exit 2
+    echo "wrong passphrase - it does not open this cartridge" >&2; echo '{"ok":false}'; exit 2
   fi
 }
 cmd_cart_keyfile() {
   store_ok; need_cart; rdx_inserted "$CART"
   rdx_read_secret || die "the cartridge's passphrase expected on stdin"
-  rdx_pass_test "$RDX_DEV" "$(jq -r .passphrase_slot <<<"$RDX_CART")" || { rdx_forget; echo "that passphrase does not open this cartridge" >&2; exit 2; }
+  rdx_pass_test "$RDX_DEV" "$(jq -r .passphrase_slot <<<"$RDX_CART")" || { rdx_forget; echo "wrong passphrase - it does not open this cartridge" >&2; exit 2; }
   local new epoch
   new=$(rdx_new_keyfile "$RDX_DEV" "$(jq -r .keyfile_slot <<<"$RDX_CART")" "$RDX_KEY"); rdx_forget
   [ -n "$new" ] || die "could not add a new key file - the cartridge is unchanged"
@@ -346,7 +347,18 @@ cmd_cart_header() {
   jq -nc --arg id "$CART" --argjson e "$epoch" '{cartridge:$id, epoch:$e}'
 }
 
+cmd_orphans_delete() {
+  store_ok; local f n=0 list
+  list=$($SHIVE_CLI rdx-keystore-orphans) || die "cannot list the key store"
+  while IFS= read -r f; do
+    [[ "$f" =~ ^(keys/[0-9a-f-]{36}\.key|headers/[0-9a-f]{6}\.img)$ ]] || continue
+    rm -f "${RDX_KEYSTORE:?}/$f" && n=$((n + 1)); rdx_audit orphan-delete file="$f"
+  done < <(jq -r '.[]' <<<"$list")
+  jq -nc --argjson n "$n" '{deleted:$n}'
+}
+
 case "$CMD" in
+  orphans-delete) cmd_orphans_delete;;
   store-create) cmd_store_create;; store-move) cmd_store_move;; store-status) $SHIVE_CLI rdx-keystore-status;;
   profile-new) cmd_profile_new;; profile-confirm) cmd_profile_confirm;; pending-cancel) cmd_pending_cancel;;
   profile-edit) cmd_profile_edit;; profile-delete) cmd_profile_delete;; profile-verify) cmd_profile_verify;;

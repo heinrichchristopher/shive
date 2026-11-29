@@ -1,12 +1,12 @@
 # Testing Shive on a real Unraid box
 
-The automated regression suite (`bash test/run.sh`, no Unraid needed) is described in README.md
-under "Contributing / running the tests" and in CLAUDE.md. This file covers what the suite cannot:
+The automated regression suite (`bash test/run.sh`, no Unraid needed) is described in
+[test/README.md](../test/README.md). This file covers what the suite cannot:
 
 - **Part A** - the core (snapshots, Docker, replication, retention, restore) on a live box,
   without risking data
-- **Part B** - the RDX module on the production server
-- **Part C** - the log of manual verifications done so far, and what is still open
+- **Part B** - the RDX module on a server with a dock
+- **Part C** - what has been verified on real systems so far, and what is still open
 
 Known limitations are listed in README.md.
 
@@ -18,8 +18,8 @@ Order matters: steps 1-8 are reversible and touch only scratch objects; step 9 g
 
 ### A1. Build and install locally
 
-`build.sh` needs GNU/Linux tools (`md5sum`, GNU `sed`, `xmllint`, `python3`). On Linux run it
-directly; on macOS build in the pinned container from the "Releasing" section of README.md. Use
+`build.sh` needs GNU/Linux tools (`md5sum`, GNU `sed`, `xmllint`, `python3`); without them, build
+in the pinned container from the "Releasing" section of README.md. Use
 today's date as the version (`./build.sh YYYY.MM.DD`, a/b/c for further builds the same day) -
 never a future one.
 
@@ -147,32 +147,12 @@ looks right.
 
 ---
 
-## Part B: RDX on the production server
+## Part B: RDX on a server with a dock
 
-Everything that does not need the production server is covered by the suite (`test/rdx.sh`) and
-was run on an Unraid VM with the real dock passed through (see Part C). These are the steps for
-the production box, in this order.
+Everything that does not need real hardware is covered by the suite (`test/rdx.sh`); the hardware
+behaviour was checked on an Unraid VM with a real dock passed through (Part C).
 
-### B1. Preflight
-
-`tools/rdx-preflight.sh` checks the platform and the dock: udev events on insert/eject, a test
-udev rule that hands over to `at now`, the eject lock (`sg_prevent`), whether Unassigned Devices
-touches the cartridge, SMART through the USB bridge, read speed, the cryptsetup features the module
-relies on (keyfile and passphrase via stdin, `--test-passphrase --key-slot`, slot rotation, header
-backup, size of the verifier container), GPT + exFAT + LUKS2 + ZFS on a loop device incl.
-export/readonly import, how pools on LUKS are detected, the share `.cfg` format, the Unraid Connect
-flash backup, and whether rsync's dry run reports every deletion. The script is not part of the
-plugin package; copy it to the server.
-
-```
-bash rdx-preflight.sh                       # safe: writes to no disk, asks before each hardware step
-bash rdx-preflight.sh --write-test /dev/disk/by-id/usb-<dock>-0:0   # DESTRUCTIVE, blank test cartridge only
-```
-
-The default mode writes to no disk; LUKS/ZFS probes run on loop files in RAM and are removed on
-exit. The report is written to `/tmp/rdx-preflight-<date>.md`.
-
-### B2. Set up
+### B1. Set up
 
 1. *Keyring*: create the key store on an encrypted pool (traffic light green), then the passphrase
    profiles. Store each passphrase in the password manager when it is shown - it is shown once.
@@ -181,10 +161,10 @@ exit. The report is written to `/tmp/rdx-preflight-<date>.md`.
    from the server.
 4. First backup (*Start backup*), then turn on *Automatic backup*.
 
-### B3. Hardware checklist
+### B2. Hardware checklist
 
 With a blank test cartridge, RDX enabled and a test share. Items 1-5 were done on the VM (Part C);
-6 and 7 are still open and need the production server.
+6 and 7 are still open.
 
 1. Watch the events: `udevadm monitor --udev --property --subsystem-match=block` in one shell.
 2. Insert a set-up cartridge: a `change` event with `DISK_MEDIA_CHANGE=1` for the dock's disk must
@@ -196,109 +176,61 @@ With a blank test cartridge, RDX enabled and a test share. Items 1-5 were done o
    drive; the button works again afterwards.
 5. Take a cartridge out by hand while no run is active: a `change` event with `DISK_MEDIA_CHANGE=1`
    appears, a run starts, finds no medium and ends quietly (no notification).
-6. Stop the array during a backup (simulated in the VM by running `event/stopping_svcs` in the
-   middle of a throttled run - 1 s, see Part C): the run stops, the cartridge stays in, closed
-   (`ls /dev/mapper` shows no `rdx-*`), and an alert says it was interrupted. **Still open on the
-   production server:** the real array stop.
+6. **Open:** stop the array during a backup: the run stops, the cartridge stays in, closed
+   (`ls /dev/mapper` shows no `rdx-*`), and an alert says it was interrupted. (In the VM this was
+   simulated by running `event/stopping_svcs` in the middle of a throttled run.)
 7. **Open:** with Unassigned Devices installed, inserting must not mount anything and must not hold
    the device.
 
 A backup can be triggered without taking the cartridge out:
 `echo "change $(cat /proc/sys/kernel/random/uuid) SHIVERDX=1" > /sys/block/sdX/uevent`.
 
-### B4. Restore from a live stick
+### B3. Restore from a live stick
 
-**Open** (phase 7): open a cartridge on a machine without Unraid and Shive, using only the
-passphrase and `RECOVERY.txt`, and copy files back. The procedure is written up with docs/RDX.md.
+**Open:** open a cartridge on a machine without Unraid and Shive, using only the passphrase and
+`RECOVERY.txt`, and copy files back. The procedure is in [RDX.md](RDX.md).
 
 ---
 
-## Part C: verification log
+## Part C: verified on real systems
 
 ### Core on Unraid 7.3.2 / ZFS 2.3.4 (2026-09-11)
 
-Scratch datasets (`pin/shivetest`, `minikeg/backup/shivetest`), schedule id `dc749d`, one recursive
-source dataset with a local target.
+- `zfs send -R -I` carries a child dataset created after the baseline send; `readonly=on` on the
+  target root is inherited by every child; the bookmark fallback sends `-i <bookmark>` and the target
+  ends up in sync.
+- Container discovery on Docker 29. Found and fixed: a bind-mounted subdirectory made `findmnt`
+  report `dataset[/subpath]`.
+- Found and fixed: a foreground `docker stop` deferred `stopping_svcs`' SIGTERM, so a container
+  ignoring SIGTERM stayed down after an array stop; `docker stop` now runs backgrounded + `wait`.
+- `zfs set`/`get`/`inherit shive:important` behave as the module expects.
 
-1. **Done** - `zfs send -R -I` with a child dataset created after the baseline send: the new child
-   (`beta`) arrived on the target in the same incremental stream, full content verified via `diff`
-   after a manual `zfs mount` (targets are `canmount`/`mountpoint`-excluded and received with `-u`,
-   so they never auto-mount - by design).
-2. **Done** - `readonly=on` on the target root propagates to every child dataset via ZFS property
-   inheritance (`zfs get -r readonly` shows `SOURCE=inherited`); no per-child `-o readonly=on`
-   needed.
-3. **Done** - bookmark fallback: with the shared snapshot destroyed on the source, the next send
-   used `zfs send -i <bookmark>` instead of `-R -i #bookmark` (which ZFS rejects), log line
-   `incremental base: bookmark #... (shared snapshot already pruned; intermediates lost)`, the
-   target ended up in sync, status success.
-4. **Done** - container discovery on Docker 29: the `|SHIVE|` separator parses correctly. Found and
-   fixed: a bind-mounted *subdirectory* of a dataset made findmnt report `dataset[/subpath]`, which
-   was taken as the dataset name verbatim. Now stripped to the real dataset name.
-5. **Open** - the `notify -l` parameter on 7.3 (drop it from `common.sh` if notifications arrive
-   empty).
-6. **Done** - found and fixed: `docker stop` ran in the foreground, so a container ignoring SIGTERM
-   deferred `stopping_svcs`' own SIGTERM; past its 60 s SIGKILL window the resume trap never ran and
-   the container stayed down after an array stop. Now `docker stop` is backgrounded + `wait`.
-   Verified before and after the fix, live and in the suite. A real array stop (not a simulated
-   SIGTERM) is still open.
-7. **Done** - `zfs set`/`get`/`inherit shive:important` on a real snapshot: `set` → value 1,
-   SOURCE=local; `inherit` → value -, SOURCE=-.
+### RDX with the real dock (Unraid 7.4.1 VM, 2026-11-26 to 2026-11-29)
 
-Both bugs are described in docs/ARCHITECTURE.md.
+Tandberg RDX dock (USB 1a5a:0006) with a 1 TB test cartridge passed through; for everything else
+virtual cartridges (qcow2 attached as USB disks), pools `tank` and `vault` (key store).
 
-### RDX with the real dock (2026-11-26)
-
-Tandberg RDX dock (USB 1a5a:0006) and a 1 TB test cartridge, passed through to an Unraid 7.4.1 VM.
-Hardware checklist items 1-5 (B3):
-
-- Insert: `change` with `DISK_MEDIA_CHANGE=1` on the disk, the partitions follow ~0.15 s later.
-  Removal by the button: the same `change`, then the partitions are removed. (Items 1, 5.)
-- With the trigger enabled, inserting the cartridge ran the backup (unlock, copy, snapshot) and
-  ejected it 7 s later; the eject's own removal event was merged, no second run. (Item 2.)
-- Button pressed during a running backup (600 MB, throttled): the dock flashed orange once and
-  kept the cartridge; the backup finished (610 MB, 147 s) and the cartridge was ejected afterwards.
-  While locked the cartridge LED blinks three times, pauses, repeats; while working it is lit; idle
-  it blinks. The button press raises no udev event. (Item 3.)
-- Mass deletion in the source: the brake stopped the share, nothing was written, the cartridge
-  stayed closed in the drive with an alert; the button ejected it afterwards (lock released), and
-  that removal ended as a quiet idle run. (Item 4.)
-- Throughput: 128 MB/s write through rsync + ZFS + LUKS (~2.1 h for 965 GB), scrub 132 MB/s.
-
-### RDX build 2026.11.28b in the VM (2026-11-28)
-
-Virtual cartridges (qcow2 attached as USB disks, `virsh attach-device` / `detach-device`), ZFS pools
-`tank` and `vault` (key store), array state simulated (no licence).
-- **Fresh snapshot per run:** insert → run → `tank/photos@shive-<cartridge id>-…` read and removed again,
-  ejected, light green. A stale own snapshot (hold `shive-rdx-<id>`) was swept at the next run.
-- **Docker-aware schedule** on `tank/docs`: before its first run → error "has no snapshot yet", nothing
-  backed up, cartridge stays, dashboard light red; after the schedule ran → its snapshot read (age 4 s),
-  no hold left. The share form shows the matching hint in German; the share list names the mode.
-- **Array stop (F13):** `event/stopping_svcs` during a 600 MB throttled run: 3 rsync processes in one
-  process group, hook done in 1 s, pool exported, mapping closed, own snapshot removed, marker gone.
-- **Pulled cartridge (F10):** `virsh detach-device` mid-copy: pool SUSPENDED, rsync in D state, the run
-  ended within ~6 s (watchdog), German alert; the marker stayed. Re-inserting: the run found the
-  marker, `dmsetup remove --force`, reopened the mapping, `zpool clear` (the stuck rsync woke up and
-  died), export, close - then the interrupted backup ran to the end (2.1 GB), ejected. Content
-  identical to the source (`diff -r`), scrub 0 errors, previous snapshot present.
-- Source checks via the API: key store (dataset and `/mnt/vault`), a missing folder and the
-  cartridge mount point are refused, in German; candidates leave the key store out.
-- Not simulable here: a run that does not exit after the cartridge vanished ("no longer reacts"
-  alert); the real array stop; a real Docker container quiesce.
-
-### Build 2026.11.28c in the VM (2026-11-28)
-
-- **Progress:** a 3 GB local send reported 0 % → 53 % → done with bytes, rate and step; an RDX copy
-  throttled to 4-6 MB/s showed share 1 of 2, 16 → 76 %, MB/s and time left, matching the rsync
-  output. Screenshots of the tile, the Schedules and the RDX tab checked (German).
-- **RDX snapshot carried along:** schedule "Photos hourly" with a local target sent while an RDX run
-  held `tank/photos@shive-<cartridge>-…` inside the `-I` range: the snapshot arrived on the target and
-  was removed by `shive-send` in the same run ("an RDX snapshot the stream carried along").
-- **No JavaScript errors** (headless Chromium console) on every tab, with the schedule editor, the
-  prune preview, the setup wizard, the share form and the assignment table opened.
-- Insert → backup → eject still automatic; dashboard light green afterwards, no job left over.
+- **Dock (B2 items 1-5):** insert and removal raise `change` with `DISK_MEDIA_CHANGE=1`, the
+  partitions follow ~0.15 s later. Inserting ran the backup and ejected the cartridge, the eject's
+  own event was merged. The button is locked during a backup (the dock flashes orange once and keeps
+  the cartridge; the press raises no udev event). A braked share wrote nothing and left the
+  cartridge closed in the drive. 128 MB/s write through rsync + ZFS + LUKS, scrub 132 MB/s.
+- **Which snapshot:** a fresh own snapshot per run, swept again; a Docker-aware schedule's snapshot
+  is read, and before its first run the share fails with "has no snapshot yet".
+- **Interruptions:** `event/stopping_svcs` during a throttled run ended it in 1 s, pool exported,
+  mapping closed. A cartridge pulled mid-copy (pool SUSPENDED, rsync in D state) ended the run within
+  ~6 s; re-inserting rescued the open state and the backup ran to the end, content identical,
+  scrub 0 errors.
+- **Overwrite:** `shred` exists on Unraid 7.4.1 (coreutils 9.12); the real `shred -v -z -n 1` ran
+  over a retired 1 GiB cartridge, record `full`, ejected. Pulling the cartridge mid-overwrite stopped
+  it (`incomplete`); an ext4/GPT medium of the same capacity was refused.
+- **GUI** (headless Chromium, de_DE): progress bars, retire and overwrite dialogs, keyring messages,
+  History & Logs with the RDX logs; folder names with quotes and HTML open as plain folders; no
+  JavaScript errors on any tab. The README screenshots come from this environment.
 
 ### Still open
 
-- Core: `notify -l` on 7.3 (C, item 5); a real array stop during a run (A6, C item 6).
-- RDX: preflight on the production server (B1), array stop during a backup and Unassigned Devices
-  (B3, items 6-7), restore from a live stick (B4).
+- Core: whether `notify -l` works on 7.3 (drop it from `common.sh` if notifications arrive empty); a
+  real array stop during a run (A6).
+- RDX: a real array stop during a backup and Unassigned Devices (B2, items 6-7), restore from a live
+  stick (B3).

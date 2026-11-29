@@ -71,7 +71,10 @@ All of this happens in the WebGUI, tabs **RDX** and **Keyring**.
 1. **Key store** (Keyring tab). The key files of the cartridges, the LUKS header backups and the
    passphrase verifiers live here. A traffic light checks it: not on the flash drive, reachable,
    on an encrypted pool, not exported as a share, no snapshots that could keep old keys. Backups
-   only run while it is green or yellow. The key store is never offered as a backup source.
+   only run while it is green or yellow. The key store is never offered as a backup source. Files
+   that belong to no cartridge any more (for example after the configuration was lost) are listed
+   with a button to delete them - Shive never deletes them by itself, because in that situation they
+   are the way to take a cartridge back.
 2. **Passphrase profile** (Keyring tab), e.g. "Home". Shive generates a passphrase of 8 words,
    shows it **once** and asks for two of the words to make sure it was written down. It is never
    stored on the server - a small LUKS container ("verifier") only lets Shive check a typed
@@ -92,6 +95,39 @@ All of this happens in the WebGUI, tabs **RDX** and **Keyring**.
    until the new one has been written.
 
 Turn **Automatic backup** on in the RDX tab, and every insertion starts a backup.
+
+**Label.** The name you give a cartridge is only what you read on the sticker and in messages; its
+identity is a random id (and the LUKS UUID). A label that an active cartridge already has is refused
+- the form says which cartridge - because two cartridges that look alike are how the wrong one gets
+pulled from the cupboard. A retired cartridge frees its label.
+
+## Retiring a cartridge
+
+**Retire…** on a cartridge card takes it out of its sets (its directories go to the other cartridges
+of each set on their next run) and deletes its key file and header backup. What happens to the data
+on it is your choice, asked in the same dialog:
+
+| Choice | Result |
+|---|---|
+| **keep it** (default) | Nothing is erased. The passphrase still opens the cartridge - the way to read it in an emergency. |
+| **make it unreadable** | Erases the encryption header (seconds, cartridge in the dock). Without the header not even the passphrase opens it. Header backups kept elsewhere (flash backups, snapshots of the key store) would undo this. |
+| **overwrite everything** | `shred -v -z -n 1` over the whole cartridge in the background: one pass of random data, one of zeros. Takes hours (about 5-6 h per TB at 100 MB/s); the dock is busy meanwhile, the progress shows on the RDX tab, and the cartridge is ejected when it is done. |
+
+Retired cartridges stay listed under **Retired cartridges** with what became of their data. From
+there a cartridge whose data was kept can still be overwritten later, and an overwrite that did
+not finish can be started again. Flash media (SSD, USB sticks) keep spare cells that no overwrite
+reaches - for those only encryption protects.
+
+**The overwrite only ever writes to the registered dock.** Before the first byte Shive checks that
+the device is the registered dock (by its udev serial), is a whole disk, is not the Unraid boot
+device, is not mounted, mapped or in use, has the capacity of this cartridge, and holds this
+cartridge's LUKS container. A cartridge without a container any more (made unreadable, or an
+earlier overwrite was interrupted) is identified by the typed label and the capacity - and it must
+be blank: a cartridge that carries a partition table or a file system is somebody's data and is
+refused, even when it has the same capacity. While it writes, a watchdog repeats the check every
+second; if the medium was changed or removed, the job is killed on the spot. The eject button is
+locked meanwhile. Nothing resumes by itself: after an interruption you start it again and type the
+label again.
 
 ---
 
@@ -121,6 +157,7 @@ when it is next inserted while the rotation window (24 h) is open.
 | **Array stopped during a backup** | The array-stop hook ends the run by its process id; rsync and its helpers are stopped as a group, the pool is exported and the cartridge closed (with retries), and it stays in the drive with an "interrupted" alert. |
 | **Cartridge pulled, cable or power lost** | A watchdog notices within seconds, stops the copy and ends the run with its own alert ("the cartridge was lost during the backup"). Put the cartridge back: the next run first closes the stale state properly (reopen, `zpool clear`, export, close) and then backs up as usual. If a process hangs in the kernel and nothing changes, a restart clears it - the data on the cartridge is not at risk, its previous snapshot is untouched. |
 | **Crash or power loss of the server** | A marker remembers the open cartridge until it is closed; the next page load, the next array start or the next run cleans up (holds released, own snapshots removed, export, close). |
+| **An overwrite is interrupted** (cancelled, medium changed, cartridge pulled, server restarted) | The cartridge is marked "overwrite did not finish", an alert says why, nothing resumes. Start it again from **Retired cartridges**. |
 | **A replication stream carried an RDX snapshot along** | `zfs send -I` takes every snapshot in its range, including one RDX holds at that moment. Shive removes it on the target right after the receive. |
 
 ---
@@ -173,6 +210,9 @@ RDX tab → Settings (stored in `/boot/config/plugins/shive/rdx/rdx.cfg`):
 | `<key store>/verifiers/<profile id>.luks` | checks a typed passphrase |
 | `/var/local/shive/rdx/` | run state, last run per cartridge, locks (RAM) |
 | `/var/log/shive/rdx/` | run logs |
+| `/var/log/shive/rdx-init.log`, `rdx-keys.log`, `rdx-shred.log` | setup and retire, keyring actions, overwrites of retired cartridges |
+
+All of these logs can be read in **History & Logs** as well.
 
 ## Command line
 
@@ -182,8 +222,8 @@ shive-rdx-run release --cartridge <id> --share <key>
 shive-rdx-run eject | recover | remind
 shive-rdx-init dock-list | dock-register --byid … | inspect | cartridge …
 shive-rdx-keys …                          # key store, profiles, rotation, key slots
-shive-rdx-retire --cartridge <id> --confirm <label> [--wipe]
+shive-rdx-retire --cartridge <id> --confirm <label> [--wipe | --shred]
+shive-rdx-shred start --cartridge <id> --confirm <label> | cancel | status
 ```
 
-Design details and every bug found on the way: [ARCHITECTURE.md](ARCHITECTURE.md), sections
-"RDX module …".
+Design details: [ARCHITECTURE.md](ARCHITECTURE.md), section "RDX module".

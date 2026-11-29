@@ -11,6 +11,7 @@ Markdown="false"
   <div class="shive-section"><div class="shive-section-head"><h3><i class="fa fa-hdd-o"></i> <?=shive_t('Cartridges')?></h3><a class="shive-btn" onclick="ShiveRDX.wiz.open()"><i class="fa fa-plus"></i> <?=shive_t('Set up a cartridge')?></a></div>
     <div id="rdx-wizard" class="shive-panel" style="display:none"></div>
     <div id="rdx-carts" class="shive-tiles wide"></div></div>
+  <div id="rdx-retired"></div>
   <div class="shive-section"><div class="shive-section-head"><h3><i class="fa fa-folder-open"></i> <?=shive_t('Shares')?></h3><a class="shive-btn" onclick="ShiveRDX.shares.addForm()"><i class="fa fa-plus"></i> <?=shive_t('Add share')?></a></div>
     <div id="rdx-share-form" class="shive-panel" style="display:none"></div>
     <div id="rdx-assign" class="shive-panel" style="display:none"></div>
