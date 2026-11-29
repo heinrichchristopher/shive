@@ -2,9 +2,9 @@
 # Build the Slackware-style package and set version + MD5 in shive.plg.
 #   ./build.sh [version]     (default: today, YYYY.MM.DD; same-day re-releases: YYYY.MM.DDa, b, c, ...)
 #
-# Needs GNU/Linux tools (md5sum, GNU sed, xmllint, python3). On macOS run it in the pinned
-# container from README.md ("Releasing"). The package is uploaded to the GitHub release exactly as
-# built here, so the MD5 in shive.plg belongs to the published file by construction.
+# Needs GNU/Linux tools (md5sum, GNU sed, xmllint, python3); README.md ("Releasing") shows the
+# pinned container. Releases are built by .github/workflows/release.yml, which attaches exactly the
+# file built here, so the MD5 in shive.plg belongs to the published file by construction.
 set -euo pipefail
 for tool in python3 md5sum xmllint; do
   command -v "$tool" >/dev/null 2>&1 || { echo "build.sh needs '$tool' - run it in the container (see README.md, Releasing)"; exit 1; }
@@ -12,7 +12,7 @@ done
 VER="${1:-$(date +%Y.%m.%d)}"
 PKG="shive-${VER}-noarch-1.txz"
 rm -rf build && mkdir -p build/pkg && cp -a src/. build/pkg/
-# This packs the working directory, not git: never ship OS metadata a checkout on a Mac may hold.
+# This packs the working directory, not git: never ship OS metadata a checkout may hold.
 find build/pkg \( -name '.DS_Store' -o -name '._*' \) -delete
 mkdir -p build/pkg/install
 cat > build/pkg/install/slack-desc <<'D'
