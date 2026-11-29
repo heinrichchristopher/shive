@@ -18,6 +18,21 @@
         support="https://github.com/heinrichchristopher/shive/issues">
 
 <CHANGES>
+###2026.11.29
+- New RDX module: offline backups to encrypted RDX cartridges (LUKS2 + ZFS). Insert a cartridge and
+  Shive backs it up and ejects it; on any error it stays in the drive, closed, with an alert.
+  Key store and passphrase profiles (Keyring tab), setup wizard, brake against mass deletions,
+  space forecast, shares spread over several cartridges, retiring a cartridge (keep, erase or
+  overwrite with shred). Details: docs/RDX.md.
+- German translation when Unraid's German language pack is active (tabs, messages, notifications).
+- Progress bars for running jobs on the dashboard tile and in the Schedules, History and RDX tabs.
+- Notifications are one fact per line; History &amp; Logs also lists the RDX logs.
+- Security: file and folder names in the snapshot browser can no longer run script; cron
+  expressions, times and property names are checked on the server too.
+- Fixes: dataset names with spaces, restoring the open folder, "Restore" state files, browsers
+  keeping old scripts after an update, and more (docs/ARCHITECTURE.md, bug log).
+- Releases are now built and published by a GitHub workflow.
+
 ###2026.11.22
 - Containers tab: start order is now a drag &amp; drop list with container icons and names
   (sequence + "not in sequence" pool; arrow buttons and Alt+Up/Down for keyboard use). Storage
