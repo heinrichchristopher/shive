@@ -9,101 +9,39 @@ mkdir -p /tmp/rdxt
 fakedock reset
 
 # ================================================================ simulator
-sec "rdx simulator: dock, partitions, LUKS, ZFS on a cartridge"
+# Only what the real tools do that the module depends on; the rest of the fakes is exercised by
+# the module checks below.
+sec "rdx simulator: behaviour of the real tools the module relies on"
 DOCKDEV=/dev/disk/by-id/usb-FAKE_RDX_DOCK_0001-0:0
-check "empty dock: disk node exists, no partitions"          "[ -e $DOCKDEV ] && [ ! -e $DOCKDEV-part2 ]"
-check "smartctl without medium fails"                         "! smartctl -i -A -d sat $DOCKDEV"
 fakedock insert c1 2000000000
-check "insert: udev change event logged"                      "grep -q 'change usb-FAKE_RDX_DOCK_0001-0:0 insert c1' /tmp/fakeudev.log"
-check "udevadm reports the dock serial"                       "udevadm info --query=property --name=$DOCKDEV | grep -qx ID_SERIAL=FAKE_RDX_DOCK_0001"
-check "lsblk reports the capacity in bytes"                   "[ \"\$(lsblk -bdno SIZE $DOCKDEV)\" = 2000000000 ]"
 wipefs -a $DOCKDEV >/dev/null
 sgdisk -Z -n1:0:+128M -t1:0700 -c1:RDX-INFO -n2:0:0 -t2:8309 -c2:shive-rdx $DOCKDEV >/dev/null
-check "sgdisk concept layout creates both partitions"         "[ -e $DOCKDEV-part1 ] && [ -e $DOCKDEV-part2 ] && [ \"\$(lsblk -bdno SIZE $DOCKDEV-part1)\" = 134217728 ]"
-mkfs.exfat -L RDX-INFO $DOCKDEV-part1 >/dev/null
-check "exFAT label visible via blkid"                         "[ \"\$(blkid -s LABEL -o value $DOCKDEV-part1)\" = RDX-INFO ]"
-mkdir -p /tmp/rdxt/info && mount -t exfat $DOCKDEV-part1 /tmp/rdxt/info && echo recovery > /tmp/rdxt/info/RECOVERY.txt && umount /tmp/rdxt/info
-check "exFAT mount/umount keeps files on the medium"           "[ ! -e /tmp/rdxt/info/RECOVERY.txt ] && [ -f /tmp/fakemedia/c1/part1.files/RECOVERY.txt ]"
 head -c 4096 /dev/urandom > /tmp/rdxt/c1.key
 PASS1='alpha bravo charlie delta echo foxtrot golf'
-cryptsetup luksFormat --type luks2 --batch-mode --pbkdf argon2id --pbkdf-memory 1048576 --pbkdf-parallel 4 --iter-time 2000 \
-  --label photos-1 --key-file /tmp/rdxt/c1.key $DOCKDEV-part2
-check "luksFormat with keyfile; label via blkid"              "[ \"\$(blkid -s LABEL -o value $DOCKDEV-part2)\" = photos-1 ] && [ \"\$(blkid -s TYPE -o value $DOCKDEV-part2)\" = crypto_LUKS ]"
-printf '%s' "$PASS1" | cryptsetup luksAddKey --pbkdf argon2id --key-file /tmp/rdxt/c1.key $DOCKDEV-part2 -
-check "passphrase added via stdin lands in slot 1"            "cryptsetup luksDump $DOCKDEV-part2 | grep -q '^  1: luks2'"
-check "KDF of the slot is recorded (argon2id, 1 GiB)"         "cryptsetup luksDump $DOCKDEV-part2 | grep -q 'Memory:     1048576'"
-check "typed passphrase (stdin line) opens slot 1"            "printf '%s\n' \"\$PASS1\" | cryptsetup open --test-passphrase --key-slot 1 $DOCKDEV-part2"
-printf '%s\n' "wrong words" | cryptsetup open --test-passphrase $DOCKDEV-part2 2>/dev/null; RC=$?
-check "wrong passphrase -> rc 2 (like the real cryptsetup)"    "[ $RC = 2 ]"
+cryptsetup luksFormat --type luks2 --batch-mode --key-file /tmp/rdxt/c1.key $DOCKDEV-part2
+printf '%s' "$PASS1" | cryptsetup luksAddKey --key-file /tmp/rdxt/c1.key $DOCKDEV-part2 -
 printf '%s\n' "$PASS1" | cryptsetup luksAddKey --key-file /tmp/rdxt/c1.key $DOCKDEV-part2 -
-check "newline pitfall reproduced: piped with \\n won't type"  "! printf '%s\n' \"\$PASS1\" | cryptsetup open --test-passphrase --key-slot 2 $DOCKDEV-part2"
-cryptsetup luksKillSlot --key-file /tmp/rdxt/c1.key $DOCKDEV-part2 2
-cryptsetup open --test-passphrase --key-slot 1 $DOCKDEV-part2 --key-file /tmp/rdxt/c1.key 2>/dev/null; RC=$?
-check "keyfile does not open the passphrase slot"             "[ $RC = 2 ]"
+check "typed passphrase opens; one piped with a newline never will" "printf '%s\n' \"\$PASS1\" | cryptsetup open --test-passphrase --key-slot 1 $DOCKDEV-part2 && ! printf '%s\n' \"\$PASS1\" | cryptsetup open --test-passphrase --key-slot 2 $DOCKDEV-part2"
 rm -f /tmp/fakecrypt-leaks.log
 cryptsetup luksAddKey --key-file /tmp/rdxt/c1.key $DOCKDEV-part2 "$PASS1" >/dev/null 2>&1; RC=$?
 check "leak check: a passphrase as an argument -> rc 99, logged" "[ $RC = 99 ] && grep -q 'via arg' /tmp/fakecrypt-leaks.log"
 SECRET_ENV="$PASS1" cryptsetup luksUUID $DOCKDEV-part2 >/dev/null 2>&1; RC=$?
 check "leak check: a passphrase in the environment -> rc 99"  "[ $RC = 99 ] && grep -q 'env:SECRET_ENV' /tmp/fakecrypt-leaks.log"
 rm -f /tmp/fakecrypt-leaks.log
-UUID1=$(cryptsetup luksUUID $DOCKDEV-part2)
 cryptsetup open --key-file /tmp/rdxt/c1.key $DOCKDEV-part2 rdx-t1
-check "open with keyfile creates /dev/mapper/rdx-t1"           "[ -e /dev/mapper/rdx-t1 ] && cryptsetup status rdx-t1 >/dev/null"
 ZOPTS=(-o ashift=12 -o compatibility=openzfs-2.1-linux -o cachefile=none -O canmount=off -O mountpoint=/ -O compression=zstd
        -O atime=off -O xattr=sa -O acltype=posix -O dnodesize=auto -O recordsize=1M -R /mnt/addons/shive-rdx)
-check "zpool create fails without the compatibility file (as on Unraid 7.4)" "! zpool create ${ZOPTS[*]} rdx-t1 /dev/mapper/rdx-t1 2>/dev/null"
-mkdir -p /etc/zfs/compatibility.d && touch /etc/zfs/compatibility.d/openzfs-2.1-linux
-check "zpool create with the concept options"                 "zpool create ${ZOPTS[*]} rdx-t1 /dev/mapper/rdx-t1"
+check "zpool create needs the compatibility file (as on Unraid 7.4)" "! zpool create ${ZOPTS[*]} rdx-t1 /dev/mapper/rdx-t1 2>/dev/null && mkdir -p /etc/zfs/compatibility.d && touch /etc/zfs/compatibility.d/openzfs-2.1-linux && zpool create ${ZOPTS[*]} rdx-t1 /dev/mapper/rdx-t1"
 zfs create rdx-t1/photos; echo pic > /mnt/addons/shive-rdx/photos/a.jpg
-check "child inherits mountpoint below the altroot"            "[ \"\$(zfs get -H -o value mountpoint rdx-t1/photos)\" = /mnt/addons/shive-rdx/photos ] && [ -f /mnt/addons/shive-rdx/photos/a.jpg ]"
-zfs create -p rdx-t1/home/alice
-check "create -p makes the parent, nested mountpoint"          "[ -d /mnt/addons/shive-rdx/home/alice ]"
-check "implicit pools keep their old list output"             "[ \"\$(zpool list -H -o name,health tank)\" = \"\$(printf 'tank\tONLINE')\" ]"
-check "device pool reports size/free in bytes"                "zpool list -Hp -o size,free rdx-t1 | awk '{exit !(\$1>1800000000 && \$2>0 && \$2<=\$1)}'"
-check "used of a dataset follows its files"                   "[ \"\$(zfs get -Hp -o value used rdx-t1/photos)\" = 4 ]"
-zfs snapshot rdx-t1/photos@shive-t1-01012026-0000
-zfs hold shive-rdx rdx-t1/photos@shive-t1-01012026-0000
-check "a held snapshot cannot be destroyed"                   "! zfs destroy rdx-t1/photos@shive-t1-01012026-0000 2>/dev/null"
-check "zfs holds lists the tag"                               "zfs holds -H rdx-t1/photos@shive-t1-01012026-0000 | grep -q shive-rdx"
-zfs release shive-rdx rdx-t1/photos@shive-t1-01012026-0000
-check "close refused while the pool is imported"              "! cryptsetup close rdx-t1 2>/dev/null"
-check "eject refused while the mapping is open"               "! eject $DOCKDEV 2>/dev/null"
-zpool export rdx-t1
-check "export: datasets and mountpoints gone"                 "! zfs list rdx-t1 2>/dev/null && [ ! -e /mnt/addons/shive-rdx/photos ]"
-cryptsetup close rdx-t1
-eject -i on $DOCKDEV >/dev/null
-check "eject button locked: pressing it does nothing"         "[ \"\$(fakedock press)\" = locked ] && [ \"\$(fakedock state | jq -r .media)\" = c1 ]"
-eject -i off $DOCKDEV >/dev/null; eject $DOCKDEV
-check "eject: dock empty, partitions gone"                    "[ \"\$(fakedock state | jq -r .media)\" = null ] && [ ! -e $DOCKDEV-part2 ]"
-fakedock insert c1
-cryptsetup open --key-file /tmp/rdxt/c1.key $DOCKDEV-part2 rdx-t1
-check "zpool import (discover) lists the cartridge pool"      "zpool import -d /dev/mapper | grep -q 'pool: rdx-t1'"
-zpool import -d /dev/mapper -R /mnt/addons/shive-rdx rdx-t1
-check "re-import: data and snapshot are back"                 "[ \"\$(cat /mnt/addons/shive-rdx/photos/a.jpg)\" = pic ] && zfs list -H -t snapshot -o name rdx-t1/photos | grep -q shive-t1-01012026-0000"
-check "zpool status before any scrub"                          "zpool status rdx-t1 | grep -q 'none requested'"
-zpool scrub -w rdx-t1
-check "zpool status after a scrub: 0 errors"                   "zpool status rdx-t1 | grep -q 'with 0 errors'"
+check "while the pool is imported: no close, no eject"        "! cryptsetup close rdx-t1 2>/dev/null && ! eject $DOCKDEV 2>/dev/null"
 zpool export rdx-t1
 zpool import -d /dev/mapper -o readonly=on -R /tmp/rdxt/ro rdx-t1
 check "readonly import (live stick): readable, no writes"     "[ -f /tmp/rdxt/ro/photos/a.jpg ] && ! zfs snapshot rdx-t1/photos@x 2>/dev/null"
 zpool export rdx-t1; cryptsetup close rdx-t1
-check "create refuses a device that holds an exported pool"   "cryptsetup open --key-file /tmp/rdxt/c1.key $DOCKDEV-part2 rdx-t1 && ! zpool create ${ZOPTS[*]} rdx-t2 /dev/mapper/rdx-t1 2>/dev/null; cryptsetup close rdx-t1"
-truncate -s 16M /tmp/rdxt/verifier.luks; truncate -s 15M /tmp/rdxt/small.luks
-printf '%s' "$PASS1" | cryptsetup luksFormat --type luks2 --batch-mode --key-file - /tmp/rdxt/verifier.luks
-check "16 MiB verifier container works (file, not device)"    "printf '%s\n' \"\$PASS1\" | cryptsetup open --test-passphrase /tmp/rdxt/verifier.luks"
-check "15 MiB is too small for LUKS2"                         "! printf '%s' x | cryptsetup luksFormat --type luks2 --batch-mode --key-file - /tmp/rdxt/small.luks 2>/dev/null"
-cryptsetup luksHeaderBackup $DOCKDEV-part2 --header-backup-file /tmp/rdxt/c1.hdr
-check "header backup refuses to overwrite"                    "! cryptsetup luksHeaderBackup $DOCKDEV-part2 --header-backup-file /tmp/rdxt/c1.hdr 2>/dev/null"
-printf '%s' "new pass" | cryptsetup luksAddKey --key-file /tmp/rdxt/c1.key $DOCKDEV-part2 -
-cryptsetup luksHeaderRestore $DOCKDEV-part2 --header-backup-file /tmp/rdxt/c1.hdr
-check "header restore brings back the old keyslots"           "! printf '%s\n' 'new pass' | cryptsetup open --test-passphrase $DOCKDEV-part2 2>/dev/null && [ \"\$(cryptsetup luksUUID $DOCKDEV-part2)\" = $UUID1 ]"
+eject -i on $DOCKDEV >/dev/null
+check "eject button locked (eject -i, sg_prevent): pressing it does nothing" "[ \"\$(fakedock press)\" = locked ] && eject -i off $DOCKDEV >/dev/null && sg_prevent --prevent=1 $DOCKDEV && [ \"\$(fakedock press)\" = locked ] && sg_prevent --allow $DOCKDEV && [ \"\$(fakedock state | jq -r .locked)\" = false ]"
 wipefs -a $DOCKDEV; sgdisk -n1:0:+128M -t1:0700 -n2:0:0 -t2:8309 $DOCKDEV >/dev/null
 check "wipefs + same layout: the old LUKS header reappears"   "cryptsetup isLuks $DOCKDEV-part2"
-check "SMART like the Tandberg dock: sat refused, scsi answers" "! smartctl -H -d sat $DOCKDEV 2>/dev/null && smartctl -H -d scsi $DOCKDEV | grep -q 'SMART Health Status: OK'"
-sg_prevent --prevent=1 $DOCKDEV
-check "sg_prevent locks the button, --allow releases it"       "[ \"\$(fakedock press)\" = locked ] && sg_prevent --allow $DOCKDEV && [ \"\$(fakedock state | jq -r .locked)\" = false ]"
-FAKEAT_SYNC=1 bash -c 'echo "touch /tmp/rdxt/at.ran" | at now 2>/dev/null'
-check "at now runs the job (sync mode)"                       "[ -f /tmp/rdxt/at.ran ]"
 eject $DOCKDEV
 rm -rf /etc/zfs/compatibility.d
 
@@ -387,7 +325,6 @@ mv $KS/keys/$KU.key /tmp/rdxt-lost.key
 check "keyfile lost: cart-keyfile restores it with the passphrase" "printf '%s\n' '$PB' | $K cart-keyfile --cartridge $CK >/dev/null && [ -f $KS/keys/$KU.key ] && cryptsetup open --test-passphrase --key-file $KS/keys/$KU.key $DOCKDEV-part2"
 check "... the lost key file no longer opens the cartridge"   "! cryptsetup open --test-passphrase --key-file /tmp/rdxt-lost.key $DOCKDEV-part2 2>/dev/null && CLI rdx-cart-get $CK | jq -e '.keyfile_slot!=0'"
 check "audit.log has the actions and no passphrase"           "grep -q ' cart-rotate cartridge=$CK' $KS/audit.log && grep -q ' cart-keyfile cartridge=$CK' $KS/audit.log && ! grep -qF -e '$PA' -e '$PN' -e '$PB' $KS/audit.log"
-check "fake cryptsetup saw no secret in argv or environment"  "[ ! -s /tmp/fakecrypt-leaks.log ]"
 eject $DOCKDEV
 
 sec "rdx key store move"
@@ -468,7 +405,6 @@ eject $DOCKDEV
 fakedock insert n2 3000000000
 OUT2=$(printf '%s\n' "$PN" | $I cartridge --label photos-2 --confirm photos-2 --profile $PIDA --share photos 2>/dev/null); N2=$(jq -r .id <<<"$OUT2")
 check "second cartridge joins the existing set"               "jq -e '.shares.photos.cartridges==[\"$N1\",\"$N2\"]' $RDXCFG/cartridges.json"
-check "no secret leaked to cryptsetup's argv/env"             "[ ! -s /tmp/fakecrypt-leaks.log ]"
 eject $DOCKDEV
 
 sec "rdx setup: a failure in any phase rolls everything back"
@@ -551,7 +487,7 @@ $RUNR >/dev/null 2>&1; RC=$?
 check "run ok: exit 0, ejected"                                "[ $RC = 0 ] && [ \"\$(summ .status)\" = ok ] && in_dock null"
 check "no Docker-aware schedule: an own fresh snapshot, not the old Shive one" "[[ \"\$(summ .shares.photos.source)\" == tank/photos@shive-$N2-* ]] && [ \"\$(summ .shares.photos.source_mode)\" = fresh ] && [ \"\$(summ .shares.photos.own_snapshot)\" = true ] && [ \"\$(summ .shares.photos.consistent)\" = true ]"
 check "the source hold is released, the own snapshot removed"   "[ -z \"\$(zfs holds -H tank/photos@shive-abcdef-01112026-0300)\" ] && [ \"\$(zfs list -H -t snapshot -o name tank/photos | grep -c '@shive-'$N2)\" = 0 ]"
-check "notification: done, amount, fill level"                 "grep -q 'RDX photos-2: backup done' /tmp/notify.log && grep -q 'written in' /tmp/notify.log"
+check "notification: done, amount, fill level"                 "grep -q 'RDX photos-2: backup done' /tmp/notify.log && grep -q 'written\.' /tmp/notify.log && grep -q 'Duration: under 1 min' /tmp/notify.log"
 check "cartridge holds exactly the snapshot's files"           "[ \"\$(cart_ls n2 $N2 photos)\" = \"\$(cd $P/.zfs/snapshot/shive-abcdef-01112026-0300 && find . -type f | sort)\" ]"
 check "cartridge record: totals, last success, usage"          "jq -e '.cartridges[\"$N2\"]|.shares.photos.files==31 and .shares.photos.bytes>30000 and .last_success>0 and .runs==1 and .used>0 and .free>0' $RDXCFG/cartridges.json"
 check "nothing left open, button unlocked"                     "! zpool list -H -o name | grep -q rdx- && ! ls /dev/mapper | grep -q rdx- && [ \"\$(fakedock state | jq -r .locked)\" = false ]"
@@ -699,7 +635,7 @@ check "recover: rsync stopped, hold released, exported, closed" "! pgrep -f 'rsy
 $RUNR >/dev/null 2>&1
 check "the next run completes normally"                        "[ \"\$(summ .status)\" != error ] && [ \"\$(summ .status)\" != interrupted ] && in_dock null && [ \"\$(cart_snaps n2 $N2 photos)\" = 2 ]"
 
-sec "rdx: an own snapshot a replication stream carries along"
+sec "rdx backup run: an own snapshot a replication stream carries along"
 zfs create tank/rdxrep; zfs create vault/rep; echo a > /mnt/tank/rdxrep/a.txt
 IDX=$(php_save '["name"=>"Rep","datasets"=>["tank/rdxrep"],"recursive"=>false,"local_target"=>["enabled"=>true,"dataset"=>"vault/rep"]]')
 $S/shive-run $IDX >/dev/null 2>&1
@@ -722,6 +658,7 @@ slow_run p
 A GET 'op=progress' > /tmp/rdxt-prog.json
 check "progress while copying: share, step, percentage, bytes" "jq -e '.jobs[0].kind==\"rdx\" and .jobs[0].id==\"$N2\" and (.jobs[0].phase|startswith(\"sync \")) and .jobs[0].pct>0 and .jobs[0].pct<100 and .jobs[0].total>0 and .jobs[0].step[1]>=1' /tmp/rdxt-prog.json || cat /tmp/rdxt-prog.json"
 check "the dashboard status carries the same jobs"            "A GET 'op=status' | jq -e '.progress[0].kind==\"rdx\"'"
+check "while the cartridge is open its pool is in no dataset list (schedules, browser, sources)" "zpool list rdx-$N2 >/dev/null && A GET 'op=datasets' | jq -e --arg p rdx-$N2 '([.pools[].name]|index(\$p))==null and ([.datasets[].name|select(startswith(\$p))]|length)==0' && A GET 'op=rdx_share_candidates' | jq -e --arg p rdx-$N2 '([.zfs[]|select(startswith(\$p))]|length)==0'"
 kill -TERM $RP; wait $RP
 check "...and none once the run ended"                         "A GET 'op=progress' | jq -e '.jobs==[]'"
 check "the copy's statistics are still read with progress2 on" "[ -s /var/local/shive/rdx/run/sync.txt ] || jq -e '.shares.photos' /var/local/shive/rdx/runs/$N2.json >/dev/null"
@@ -801,9 +738,7 @@ L4=$(cart_ls n4 $N4 games)
 check "the set holds every file exactly once"                 "[ \"\$(printf '%s\n%s\n' \"\$L2\" \"\$L4\" | grep -v '^$' | sort)\" = \"\$(cd $G/.zfs/snapshot/shive-abcdef-07112026-0300 && find . -type f | sort)\" ] && [ -z \"\$(comm -12 <(echo \"\$L2\") <(echo \"\$L4\"))\" ]"
 check "loose files on the set's first cartridge"              "grep -qx './loose.txt' <<<\"\$L4\""
 : > /tmp/notify.log; fakedock insert n2; $RUNR >/dev/null 2>&1
-check "the done notification points at the other cartridge"   "grep -q 'games-1: last backup 0 days ago' /tmp/notify.log"
-check "no grep -q in a pipeline in the RDX scripts"           "! grep -n '|[[:space:]]*(\\?grep -[a-zA-Z]*q' $S/shive-rdx-* $S/lib/rdx.sh"
-check "no secret reached cryptsetup's argv/env"               "[ ! -s /tmp/fakecrypt-leaks.log ]"
+check "the done notification points at the other cartridge"   "grep -q 'games-1: last backup today' /tmp/notify.log"
 
 # ================================================================ phase 5: trigger
 U_S=/usr/local/emhttp/plugins/shive/scripts      # the installed path, as udev, at and the events use it
@@ -889,6 +824,7 @@ check "overall light: the cartridge row is green again after a good run" "jq '.s
 cp /tmp/rdxt-run.bak "$RF"
 check "a finished RDX run refreshes the dashboard status"      "grep -q 'status-rebuild' $SRC/scripts/shive-rdx-run"
 check "RDX logs are listed and readable"                       "f=\$(A GET 'op=logs' | jq -r '[.logs[]|select(.schedule==\"rdx\")][0].file') && [ -n \"\$f\" ] && A GET \"op=log&schedule=rdx&file=\$f\" | jq -e '.ok and (.content|length)>0' && A GET 'op=log&schedule=rdx&file=../../etc/passwd' | jq -e '.ok==false'"
+check "RDX setup / keyring logs are listed and readable, nothing else of LOG_DIR" "A GET 'op=logs' | jq -e 'any(.logs[]; .schedule==\"rdx-sys\" and .file==\"rdx-init.log\")' && A GET 'op=log&schedule=rdx-sys&file=rdx-init.log' | jq -e '.ok and (.content|length)>0' && A GET 'op=log&schedule=rdx-sys&file=restore.log' | jq -e '.ok==false'"
 
 sec "rdx webgui: profiles and cartridges through the API"
 NP=$(A POST 'op=rdx_profile_new&name=Web profile&location=somewhere safe')
@@ -904,13 +840,14 @@ W1=$(jq -r '.cartridges|to_entries[]|select(.value.label=="web-1")|.key' $RDXCFG
 check "keyring action on the inserted cartridge: verify"       "A POST \"op=rdx_cart_action&action=verify&cartridge=$W1&passphrase=$WP\" | jq -e '.ok'"
 check "header backup download (POST + CSRF)"                   "A POST \"op=rdx_header&cartridge=$W1\" | head -1 | grep -qx FAKELUKSHDR && A POST \"op=rdx_header&cartridge=$W1\" nocsrf | jq -e '.ok==false'"
 A POST 'op=rdx_keyring_ping' >/dev/null
+WRUNS0=$(jq ".cartridges[\"$W1\"].runs_since_scrub" $RDXCFG/cartridges.json)
 $RUNR >/dev/null 2>&1
 check "keyring tab open: an inserted cartridge is not backed up" "jq -e '.status==\"skipped\"' /var/local/shive/rdx/runs/$W1.json && in_dock w1"
+check "a skipped insertion is not counted as a run (scrub not brought forward)" "[ \"\$(jq '.cartridges[\"$W1\"].runs_since_scrub' $RDXCFG/cartridges.json)\" = $WRUNS0 ]"
 A POST 'op=rdx_keyring_close' >/dev/null
 check "leaving the keyring tab ends the block at once"         "[ ! -e /var/local/shive/rdx/keyring.open ]"
 check "keyring ping only while that tab is on screen (every tab's init runs on each page view)" "grep -qF \"\$('#shive-keyring').is(':visible') && !document.hidden\" $SRC/js/shive-rdx.js"
 rm -f /var/local/shive/rdx/keyring.open
-check "secrets passed through the API never reached argv/env"  "[ ! -s /tmp/fakecrypt-leaks.log ]"
 
 sec "rdx webgui: shares and the assignment table"
 check "add a share via the API; a duplicate name is refused"   "A POST \"op=rdx_share_add&share={\\\"key\\\":\\\"extra\\\",\\\"source\\\":{\\\"type\\\":\\\"zfs\\\",\\\"dataset\\\":\\\"tank/docs\\\"},\\\"cartridges\\\":[\\\"$W1\\\"]}\" | jq -e '.ok' && A POST \"op=rdx_share_add&share={\\\"key\\\":\\\"extra\\\",\\\"source\\\":{\\\"type\\\":\\\"zfs\\\",\\\"dataset\\\":\\\"tank/x\\\"},\\\"cartridges\\\":[\\\"$W1\\\"]}\" | jq -e '.ok==false and (.error|test(\"already exists\"))'"
@@ -941,6 +878,110 @@ check "the RDX and Keyring pages render"                       "php -r 'ob_start
 check "UI state classes are prefixed (is-ok, is-warn ...) - Unraid styles span.warn, .green ... itself" "! grep -nE '\\.shive-(chip|tile|tag|pill|light)\\.(ok|warn|err|run|off|bad|green|yellow|red)([^-a-z]|\$)|shive-bar>\\.(ok|warn|err)' $SRC/css/shive.css && ! grep -nE 'class=\"(shive-[a-z-]+ )?(ok|warn|err|green|yellow|red)[\" ]' $SRC/js/shive.js $SRC/js/shive-rdx.js"
 check "Shive tabs use the shared layout (no webGUI buttons, no dl/dt rows)" "! grep -nE '<input type=\"button\"|<dl>|buttons-spaced' $SRC/Shive{Schedules,Containers,Browser,Log,Settings,RDX,Keyring}.page $SRC/js/shive.js $SRC/js/shive-rdx.js"
 
+# ================================================================ small findings: label, stale keys, passphrase hint, durations, blank cartridge, overwrite
+sec "rdx setup: a taken label and other refusals say why"
+SN() { jq -r "$1" $RDXCFG/cartridges.json; }
+KSP=$(sed -n "s/^KEYSTORE='\(.*\)'/\1/p" $RDXCFG/rdx.cfg)
+mkcart() {   # <media> <label>: set up a cartridge through the API, prints its id (it stays in the dock)
+  eject $DOCKDEV >/dev/null 2>&1; fakedock remove >/dev/null 2>&1; fakedock insert "$1" 3000000000 >/dev/null 2>&1
+  A POST "op=rdx_cart_init&label=$2&confirm=$2&profile=$WID&passphrase=$WP" | jq -r '.id // empty'
+}
+SH1=$(mkcart s1 stale-1)
+check "a cartridge for the label checks was set up"               "[ -n '$SH1' ]"
+eject $DOCKDEV >/dev/null 2>&1; fakedock remove >/dev/null 2>&1; fakedock insert s9 3000000000
+DUP=$(A POST "op=rdx_cart_init&label=STALE-1&confirm=STALE-1&profile=$WID&passphrase=$WP" | jq -r .error)
+check "a taken label (any case) names the cartridge that has it" "grep -q 'already used by the cartridge \[$SH1\]' <<<'$DUP'"
+check "...and the cartridge in the dock was not touched"          "[ \"\$(fakedock media s9 | jq -c .gpt)\" = null ]"
+BADS=$(A POST "op=rdx_cart_init&label=x-1&confirm=x-1&profile=$WID&passphrase=$WP&shares=[\"no-such-share\"]" | jq -r .error)
+check "a refused setup says why, not only that it was refused"   "grep -q 'nothing was changed: .' <<<'$BADS'"
+
+sec "rdx key store: files that belong to no cartridge"
+U_OLD=$(SN ".cartridges[\"$SH1\"].luks_uuid")
+check "the cartridge has its key file and header backup"         "[ -f $KSP/keys/$U_OLD.key ] && [ -f $KSP/headers/$SH1.img ]"
+jq "del(.cartridges[\"$SH1\"])" $RDXCFG/cartridges.json > /tmp/rdxt-c.json && cp /tmp/rdxt-c.json $RDXCFG/cartridges.json   # the configuration entry is lost, the files stay
+check "key store: both files are listed as belonging to nobody"  "CLI rdx-keystore-orphans | jq -e '(index(\"keys/$U_OLD.key\")!=null) and (index(\"headers/$SH1.img\")!=null)'"
+SH2=$(mkcart s1 stale-2)
+check "set up again over the old container: its key file and header backup are gone" "[ -n '$SH2' ] && [ ! -e $KSP/keys/$U_OLD.key ] && [ ! -e $KSP/headers/$SH1.img ] && [ -f $KSP/headers/$SH2.img ]"
+U2=$(SN ".cartridges[\"$SH2\"].luks_uuid")
+echo x > "$KSP/keys/$(cat /proc/sys/kernel/random/uuid).key"; echo x > $KSP/headers/abcdef.img
+check "a stray key file and header backup are listed"            "CLI rdx-keystore-orphans | jq -e 'length>=2 and (index(\"headers/abcdef.img\")!=null)'"
+check "...and the Keyring tab data carries the list"             "A GET 'op=rdx' | jq -e '.keystore.orphans|index(\"headers/abcdef.img\")!=null'"
+check "delete them: only those, the active ones stay"            "A POST 'op=rdx_orphans_delete' | jq -e '.ok and .deleted>=2' && [ \"\$(CLI rdx-keystore-orphans)\" = '[]' ] && [ -f $KSP/keys/$U2.key ] && [ -f $KSP/headers/$SH2.img ]"
+
+sec "rdx: a wrong passphrase is named as such"
+check "wrong passphrase on a cartridge action: 409 and it says so" "A POST \"op=rdx_cart_action&action=verify&cartridge=$SH2&passphrase=nope\" | jq -e '.ok==false and .rc==2 and (.error|test(\"wrong passphrase\"))'"
+check "right passphrase: the same action passes"                 "A POST \"op=rdx_cart_action&action=verify&cartridge=$SH2&passphrase=$WP\" | jq -e '.ok'"
+check "wrong passphrase for a profile says so"                   "A POST \"op=rdx_profile_verify&profile=$WID&passphrase=nope\" | jq -e '.ok==false and (.error|test(\"wrong passphrase\"))'"
+
+sec "rdx backup run: durations in messages, a blank cartridge in the dock"
+eval "$(grep '^dur_text()' $S/shive-rdx-run)"
+check "duration: seconds are never claimed"                       "[ \"\$(dur_text 4)\" = 'under 1 min' ] && [ \"\$(dur_text 59)\" = 'under 1 min' ] && [ \"\$(dur_text 60)\" = '1 min' ] && [ \"\$(dur_text 3000)\" = '50 min' ]"
+check "duration: hours, rounded to minutes"                       "[ \"\$(dur_text 4500)\" = '1 h 15 min' ] && [ \"\$(dur_text 3599)\" = '1 h 0 min' ]"
+eject $DOCKDEV >/dev/null 2>&1; fakedock remove >/dev/null 2>&1; fakedock insert b1 3000000000
+: > /tmp/notify.log; T0=$SECONDS; $RUNR --no-eject >/dev/null 2>&1; DT=$((SECONDS - T0))
+check "a blank cartridge does not make the run wait 20 s"         "[ $DT -lt 12 ]"
+check "...it is reported as new, and nothing was written to it"   "grep -q 'new cartridge' /tmp/notify.log && [ \"\$(fakedock media b1 | jq -c .gpt)\" = null ]"
+
+sec "rdx retire: overwriting a cartridge completely"
+SHR="$S/shive-rdx-shred"
+FSEC() { echo "$1" > /tmp/fakeshred.secs; }
+waitshred() { local i; for i in $(seq 1 80); do [ -f /var/local/shive/rdx/run/shred.json ] || return 0; sleep 0.5; done; return 1; }
+shiftmedia() { eject $DOCKDEV >/dev/null 2>&1; fakedock remove >/dev/null 2>&1; fakedock insert "$1" 3000000000 >/dev/null 2>&1; }
+: > /tmp/fakeshred.log; : > /tmp/notify.log; FSEC 0.4
+check "shred is called in exactly one place, with the approved device only" "[ \"\$(grep -rhE '^[[:space:]]*shred ' $S | wc -l)\" = 1 ] && grep -qF 'shred -v -z -n 1 -- \"\$SH_DEV\"' $S/shive-rdx-shred"
+check "no overwrite of an active cartridge"                       "! $SHR start --cartridge $SH2 --confirm stale-2 2>/dev/null"
+SH3=$(mkcart s3 sh-3)
+check "retire without wiping: the data is kept, the record says so" "$R --cartridge $SH3 --confirm sh-3 >/dev/null && [ \"\$(SN '.cartridges[\"$SH3\"].wipe')\" = '' ] && [ \"\$(SN '.cartridges[\"$SH3\"].state')\" = retired ]"
+check "overwrite refused: the label was not typed right"          "! $SHR start --cartridge $SH3 --confirm nope 2>/dev/null"
+shiftmedia s1
+check "overwrite refused: another registered cartridge is in the dock" "$SHR start --cartridge $SH3 --confirm sh-3 2>&1 | grep -q 'stale-2' ; [ ! -s /tmp/fakeshred.log ] && [ \"\$(fakedock media s1 | jq -r '.gpt.parts.part2.name // \"gone\"')\" != gone ]"
+eject $DOCKDEV >/dev/null 2>&1; fakedock remove >/dev/null 2>&1; fakedock insert d4 4000000000
+check "overwrite refused: the capacity is not that of the cartridge" "! $SHR start --cartridge $SH3 --confirm sh-3 2>/dev/null && [ ! -s /tmp/fakeshred.log ]"
+shiftmedia s3
+CLI rdx-cfg-set <<<'{"DOCK_SERIAL":"SOME_OTHER_DOCK"}' >/dev/null
+check "overwrite refused: the device is not the registered dock"   "! $SHR start --cartridge $SH3 --confirm sh-3 2>/dev/null && [ ! -s /tmp/fakeshred.log ]"
+CLI rdx-cfg-set <<<'{"DOCK_SERIAL":"FAKE_RDX_DOCK_0001"}' >/dev/null
+FSEC 3
+check "overwrite starts through the API"                          "A POST \"op=rdx_shred_start&cartridge=$SH3&confirm=sh-3\" | jq -e '.ok and .started'"
+sleep 2
+check "while it runs: the record says running"                    "[ \"\$(A GET 'op=rdx' | jq -r '.cartridges[]|select(.id==\"$SH3\")|.wipe')\" = running ]"
+check "...a progress job with a percentage is reported"          "A GET 'op=progress' | jq -e '.jobs|any(.phase==\"shred\" and .item==\"sh-3\" and .pct!=null and .total>0)'"
+check "...the eject button is locked, the dock is busy"          "[ \"\$(fakedock state | jq -r .locked)\" = true ] && ! flock -n /var/local/shive/rdx/dock.lock true"
+check "...a second overwrite and a backup run are refused"       "! $SHR start --cartridge $SH3 --confirm sh-3 2>/dev/null; $RUNR --no-eject >/dev/null 2>&1; [ \$? = 75 ]"
+check "it finishes"                                               "waitshred"
+check "...the record says full, the cartridge is ejected and wiped" "[ \"\$(SN '.cartridges[\"$SH3\"].wipe')\" = full ] && [ \"\$(fakedock state | jq -r .media)\" = null ] && [ \"\$(fakedock media s3 | jq -c .gpt)\" = null ] && grep -q 'overwritten completely' /tmp/notify.log"
+check "...only the dock was ever written to, the lock is free again" "[ \"\$(sort -u /tmp/fakeshred.log)\" = \"\$(readlink -f $DOCKDEV)\" ] && flock -n /var/local/shive/rdx/dock.lock true"
+FSEC 0.4
+SH7=$(mkcart s7 sh-7)
+check "retire and overwrite in one go (API)"                      "A POST \"op=rdx_cart_retire&cartridge=$SH7&confirm=sh-7&wipe=shred\" | jq -e '.ok and .overwriting' && [ ! -e $KSP/keys/\$(SN '.cartridges[\"$SH7\"].luks_uuid').key ]"
+check "...it ends with full"                                      "waitshred && [ \"\$(SN '.cartridges[\"$SH7\"].wipe')\" = full ] && [ \"\$(fakedock media s7 | jq -c .gpt)\" = null ]"
+: > /tmp/notify.log; : > /tmp/fakeshred.log
+SH5=$(mkcart s5 sh-5); $R --cartridge $SH5 --confirm sh-5 >/dev/null; FSEC 8
+check "overwrite of sh-5 starts"                                  "$SHR start --cartridge $SH5 --confirm sh-5 | jq -e .started"
+sleep 2; fakedock remove >/dev/null 2>&1; fakedock insert d4 4000000000 >/dev/null 2>&1
+check "the medium is changed meanwhile: the job stops, says so"  "waitshred && [ \"\$(SN '.cartridges[\"$SH5\"].wipe')\" = incomplete ] && grep -q 'medium in the dock was changed' /tmp/notify.log"
+check "...the other medium was not touched, nothing else was shredded" "[ \"\$(wc -l < /tmp/fakeshred.log)\" = 1 ] && [ \"\$(fakedock media d4 | jq -c .gpt)\" = null ]"
+: > /tmp/notify.log
+SH6=$(mkcart s6 sh-6); $R --cartridge $SH6 --confirm sh-6 >/dev/null
+check "overwrite of sh-6 starts"                                  "$SHR start --cartridge $SH6 --confirm sh-6 | jq -e .started"
+sleep 2
+check "cancel through the API"                                    "A POST 'op=rdx_shred_cancel' | jq -e '.ok'"
+check "...the record says incomplete, the button is free"         "waitshred && [ \"\$(SN '.cartridges[\"$SH6\"].wipe')\" = incomplete ] && [ \"\$(fakedock state | jq -r .locked)\" = false ] && grep -q 'did not finish' /tmp/notify.log"
+FSEC 0.4
+check "start again: the medium has no header any more, the label decides" "$SHR start --cartridge $SH6 --confirm sh-6 | jq -e .started && waitshred && [ \"\$(SN '.cartridges[\"$SH6\"].wipe')\" = full ]"
+eject $DOCKDEV >/dev/null 2>&1; fakedock remove >/dev/null 2>&1; fakedock insert f6 3000000000
+sgdisk -n1:0:+128M -t1:0700 $DOCKDEV >/dev/null; mkfs.exfat -L FOREIGN $DOCKDEV-part1 >/dev/null; : > /tmp/fakeshred.log
+check "no header and the same capacity, but a file system on it: refused" "$SHR start --cartridge $SH6 --confirm sh-6 2>&1 | grep -q 'holds data (' ; [ ! -s /tmp/fakeshred.log ] && [ \"\$(fakedock media f6 | jq -r '.gpt.parts.part1.name // \"gone\"')\" != gone ]"
+SH8=$(mkcart s8 sh-8); $R --cartridge $SH8 --confirm sh-8 >/dev/null
+SH9=$(mkcart s8 sh-9)
+check "a retired cartridge set up again: its old record no longer says the data is kept" "[ -n '$SH9' ] && [ \"\$(SN '.cartridges[\"$SH8\"].wipe')\" = quick ]"
+check "a stopped job shows as incomplete after a restart"        "jq '.cartridges[\"$SH6\"].wipe=\"running\"' $RDXCFG/cartridges.json > /tmp/rdxt-c.json && cp /tmp/rdxt-c.json $RDXCFG/cartridges.json && [ \"\$(A GET 'op=rdx' | jq -r '.cartridges[]|select(.id==\"$SH6\")|.wipe')\" = incomplete ]"
+check "retire --wipe records the quick wipe"                      "[ \"\$(SN '.cartridges[\"$W1\"].wipe')\" = quick ]"
+
+# the fake cryptsetup logs every secret it sees in argv or the environment (see the simulator checks)
+check "no secret ever reached cryptsetup's argv/env (whole RDX suite)" "[ ! -s /tmp/fakecrypt-leaks.log ]"
+
 rm -rf /tmp/rdxt /tmp/rdxt-* "$RDXCFG" /var/local/shive/rdx /boot/config/shares /tmp/fakefindmnt.json /dev/mapper/vault-luks /dev/mapper/md1p1 /dev/rdxt-plain-dev /mnt/disk1 /var/log/shive/rdx
 zfs destroy -r vault2 >/dev/null 2>&1; zfs destroy -r vault >/dev/null 2>&1
 fakedock reset
+

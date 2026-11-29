@@ -1,10 +1,9 @@
 /* shive – dashboard tile refresh (loaded by ShiveDashboard.page, after shive.js and the catalog) */
 (function () {
   var icons = { ok: 'fa-check-circle', warning: 'fa-exclamation-triangle', error: 'fa-times-circle' };
-  var U = Shive.util, t = U.t, N = U.N;
+  var U = Shive.util, t = U.t, N = U.N, esc = U.esc;
   var WORDS = { brake: N('brake'), nospace: N('no space'), error: N('error'), interrupted: N('interrupted'), local: N('local'), remote: N('remote') };
   function w(s) { return t(WORDS[s] || s); }   // run/send status words are marked in shive.js
-  function esc(s) { return $('<div>').text(s == null ? '' : s).html(); }
   function ago(d) {
     if (!d) return '–';
     var s = (Date.now() - new Date(d)) / 1000;

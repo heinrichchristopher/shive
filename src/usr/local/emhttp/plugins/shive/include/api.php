@@ -44,6 +44,8 @@ function rdx_reply(array $r): never {
   if ($r['rc'] === 0) reply(['ok' => true] + (is_array($r['json']) ? $r['json'] : []));
   reply(['ok' => false, 'error' => $r['error'] ?: 'failed', 'rc' => $r['rc']], $r['rc'] === 2 ? 409 : 400);
 }
+// log files of the RDX scripts in LOG_DIR itself => label in the log list
+const RDX_SYS_LOGS = ['rdx-init.log' => 'RDX setup and retire', 'rdx-keys.log' => 'RDX keyring', 'rdx-shred.log' => 'RDX overwrite'];
 function rdx_errs(array $err): never { $err ? reply(['ok' => false, 'error' => implode('; ', $err), 'errors' => $err], 400) : reply(['ok' => true]); }
 
 $post = $_SERVER['REQUEST_METHOD'] === 'POST';
@@ -133,6 +135,8 @@ switch ($op) {
     // local_target/remote_target.dataset is a ROOT: every source lands at <root>/<basename>,
     // so it's the root itself (not some computed parent) that must already exist for the
     // first receive to succeed - zfs receive creates exactly one new leaf, never a chain.
+    // POST like test_remote: it may open an ssh connection to the host typed into the editor.
+    if (!$post) fail('POST');
     $ds = trim($in['dataset'] ?? ''); $target = $in['target'] ?? 'local';
     if ($ds === '') fail('dataset required');
     zfs_exec($target, 'zfs list -H -o name ' . escapeshellarg($ds), $rc);
@@ -144,6 +148,7 @@ switch ($op) {
     $o = zfs_exec($target, 'zfs create -p ' . escapeshellarg($ds), $rc);
     reply(['ok' => $rc === 0, 'output' => $o, 'root' => $ds], $rc === 0 ? 200 : 500);
   case 'test_remote':
+    if (!$post) fail('POST');   // contacts another host (and may add its key to known_hosts)
     $spec = $in['spec'] ?? '';
     try { [$pre, $ds] = zfs_ssh($spec); } catch (Throwable $e) { fail($e->getMessage()); }
     // $ds is the configured backup ROOT (sources land at <root>/<basename>), so probe it
@@ -265,6 +270,9 @@ switch ($op) {
     if (!empty($in['flash_ok'])) $a[] = '--flash-ok';
     set_time_limit(600);
     rdx_reply(rdx_script('shive-rdx-keys', $a));
+  case 'rdx_orphans_delete':
+    if (!$post) fail('POST');
+    rdx_reply(rdx_script('shive-rdx-keys', ['orphans-delete']));
   case 'rdx_profile_new': case 'rdx_rotate_start':
     if (!$post) fail('POST');
     $own = ($in['passphrase'] ?? '') !== '';
@@ -317,8 +325,15 @@ switch ($op) {
   case 'rdx_cart_retire':
     if (!$post) fail('POST');
     $a = ['--cartridge', (string)($in['cartridge'] ?? ''), '--confirm', (string)($in['confirm'] ?? '')];
-    if (!empty($in['wipe'])) $a[] = '--wipe';
+    // wipe: '' keep the data | 'quick' erase the container header (seconds) | 'shred' overwrite everything in the background (hours)
+    $wipe = (string)($in['wipe'] ?? '');
+    if ($wipe === 'shred') $a[] = '--shred'; elseif ($wipe !== '' && $wipe !== '0') $a[] = '--wipe';
+    set_time_limit(120);
     rdx_reply(rdx_script('shive-rdx-retire', $a));
+  case 'rdx_shred_start': case 'rdx_shred_cancel':
+    if (!$post) fail('POST');
+    if ($op === 'rdx_shred_cancel') rdx_reply(rdx_script('shive-rdx-shred', ['cancel']));
+    rdx_reply(rdx_script('shive-rdx-shred', ['start', '--cartridge', (string)($in['cartridge'] ?? ''), '--confirm', (string)($in['confirm'] ?? '')]));
   case 'rdx_run':
     // "Start backup now" - the same run the trigger starts, in the background
     if (!$post) fail('POST');
@@ -355,14 +370,18 @@ switch ($op) {
       $cid = explode('-', basename($f))[0];
       $list[] = ['schedule' => 'rdx', 'label' => 'RDX ' . ($lbl[$cid] ?? (basename($f, '.log'))), 'file' => basename($f), 'size' => filesize($f), 'mtime' => filemtime($f)];
     }
+    // the RDX scripts that are not backup runs: setup and retire, keyring actions, overwriting
+    foreach (RDX_SYS_LOGS as $f => $l) if (is_file("$dir/$f"))
+      $list[] = ['schedule' => 'rdx-sys', 'label' => shive_t($l), 'file' => $f, 'size' => filesize("$dir/$f"), 'mtime' => filemtime("$dir/$f")];
     usort($list, fn($a, $b) => $b['mtime'] <=> $a['mtime']);
     reply(['ok' => true, 'logs' => array_slice($list, 0, 200)]);
   case 'log':
     $dir = rtrim(shive_cfg()['LOG_DIR'], '/');
     $f = basename($in['file'] ?? ''); $s = basename($in['schedule'] ?? '');
-    if ($s !== 'restore' && $s !== 'rdx' && (!shive_valid_id($s) || !str_ends_with($f, '.log'))) fail('not found', 404);
+    if (!in_array($s, ['restore', 'rdx', 'rdx-sys'], true) && (!shive_valid_id($s) || !str_ends_with($f, '.log'))) fail('not found', 404);
     if ($s === 'rdx' && !preg_match('/^[A-Za-z0-9_.-]+\.log$/', $f)) fail('not found', 404);
-    $path = $s === 'restore' ? "$dir/restore.log" : "$dir/$s/$f";
+    if ($s === 'rdx-sys' && !isset(RDX_SYS_LOGS[$f])) fail('not found', 404);
+    $path = $s === 'restore' ? "$dir/restore.log" : ($s === 'rdx-sys' ? "$dir/$f" : "$dir/$s/$f");
     if (!is_file($path)) fail('not found', 404);
     reply(['ok' => true, 'content' => shive_run('tail -n 2000 ' . escapeshellarg($path))]);
   case 'history':

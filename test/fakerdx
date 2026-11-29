@@ -6,7 +6,7 @@
 #   fakedock   control: insert/remove/press/state/reset (what a human does at the dock)
 #   cryptsetup luksFormat/luksAddKey/luksKillSlot/open/close/luksUUID/isLuks/luksDump/
 #              luksHeaderBackup/luksHeaderRestore/status   (LUKS2 semantics incl. stdin rules)
-#   sgdisk wipefs mkfs.exfat mount umount eject udevadm smartctl blkid lsblk partprobe at
+#   sgdisk wipefs mkfs.exfat mount umount eject udevadm smartctl blkid lsblk partprobe at shred
 #
 # Model: every block device is a regular file. A file whose first line is "FAKEDEV <media> <part>"
 # stands for a cartridge (part = disk|part1|part2); its state lives in /tmp/fakemedia/<media>/
@@ -292,6 +292,10 @@ def cmd_cryptsetup(a):
         dev_put(r, st); remember(key); return
     if act in ('luksAddKey', 'luksKillSlot', 'luksUUID', 'isLuks', 'luksDump', 'luksHeaderBackup',
                'luksHeaderRestore', 'open', 'luksOpen'):
+        if act in ('luksUUID', 'isLuks') and os.path.isfile(pos[1]) and open(pos[1], 'rb').read(12) == b'FAKELUKSHDR\n':
+            # like the real cryptsetup, a header backup file can stand in for the device
+            if act == 'isLuks': sys.exit(0)
+            print(json.loads(open(pos[1]).read().split('\n')[1])['uuid']); return
         dev = pos[1]; r = need_dev(dev)
         st = dev_get(r); L = st.get('luks')
         if act == 'isLuks': sys.exit(0 if L else 1)
@@ -601,6 +605,27 @@ def cmd_lsblk(a):
             vals.append(str(v))
         print(' '.join(vals))
 
+def cmd_shred(a):
+    """shred -v -z -n 1 -- <device>: the fake overwrites a whole fake disk. The header goes first (like the real one, which
+    starts at sector 0), then it counts through the passes; /tmp/fakeshred.secs sets the time per pass (default 0.4 s). Every
+    call is logged to /tmp/fakeshred.log with the real path it was aimed at - the tests check that only the dock was ever hit."""
+    dev = a[-1]; rp = os.path.realpath(dev)
+    with open('/tmp/fakeshred.log', 'a') as f: f.write(rp + '\n')
+    r = resolve(dev)
+    if r is None or r[0] != 'media' or r[2] != 'disk' or not r[1]:
+        die('shred: %s: failed to open for writing: No such device or address' % dev, 1)
+    m = media_meta(r[1])
+    passes = int(a[a.index('-n') + 1]) + (1 if '-z' in a or any(x.startswith('-') and not x.startswith('--') and 'z' in x for x in a[:-1]) else 0)
+    secs = float((open('/tmp/fakeshred.secs').read().strip() if os.path.exists('/tmp/fakeshred.secs') else '0.4') or 0.4)
+    m['gpt'] = None; m['parts'] = {}; m['stale_parts'] = {}; media_save(r[1], m); dock_sync()
+    mib = m['capacity'] // MIB
+    for p in range(1, passes + 1):
+        kind = '(random)' if p == 1 else '(000000)'
+        print('shred: %s: pass %d/%d %s...' % (dev, p, passes, kind), file=sys.stderr, flush=True)
+        for q in (25, 50, 75, 100):
+            time.sleep(secs / 4)
+            print('shred: %s: pass %d/%d %s...%dMiB/%dMiB %d%%' % (dev, p, passes, kind, mib * q // 100, mib, q), file=sys.stderr, flush=True)
+
 def cmd_at(a):
     script = sys.stdin.read()
     n = sum(1 for _ in open('/tmp/fakeat.log')) + 1 if os.path.exists('/tmp/fakeat.log') else 1
@@ -618,7 +643,7 @@ def cmd_at(a):
 TOOLS = {'fakedock': cmd_fakedock, 'cryptsetup': cmd_cryptsetup, 'sgdisk': cmd_sgdisk, 'wipefs': cmd_wipefs,
          'mkfs.exfat': cmd_mkfs_exfat, 'mount': cmd_mount, 'umount': cmd_umount, 'eject': cmd_eject,
          'udevadm': cmd_udevadm, 'smartctl': cmd_smartctl, 'blkid': cmd_blkid, 'lsblk': cmd_lsblk,
-         'at': cmd_at, 'partprobe': lambda a: None, 'sg_prevent': cmd_sg_prevent}
+         'at': cmd_at, 'shred': cmd_shred, 'partprobe': lambda a: None, 'sg_prevent': cmd_sg_prevent}
 if __name__ == '__main__':
     me = os.path.basename(sys.argv[0])
     if me == 'fakerdx':

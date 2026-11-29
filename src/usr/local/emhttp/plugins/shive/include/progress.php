@@ -30,6 +30,12 @@ function shive_progress(): array {
     elseif ($job['phase'] === 'scrub' && !empty($a['pool'])) $job += shive_progress_scrub((string)$a['pool']);
     $jobs[] = shive_progress_finish($job);
   }
+  // overwriting a retired cartridge (shive-rdx-shred): its own job, hours long
+  $sj = json_decode((string)@file_get_contents(RDX_VAR_PATH . '/run/shred.json'), true);
+  if (is_array($sj) && !empty($sj['pid']) && file_exists('/proc/' . (int)$sj['pid'])) {
+    $jobs[] = shive_progress_finish(['kind' => 'rdx', 'key' => 'rdx:' . ($sj['cartridge'] ?? ''), 'id' => (string)($sj['cartridge'] ?? ''), 'phase' => 'shred',
+                                     'item' => $sj['label'] ?? null] + shive_progress_shred($sj));
+  }
   return $jobs;
 }
 const RDX_VAR_PATH = SHIVE_VAR . '/rdx';
@@ -106,5 +112,24 @@ function shive_progress_scrub(string $pool): array {
   $out = [];
   if (preg_match('/([\d.]+)% done/', $s, $m)) $out['pct'] = (float)$m[1];
   if (preg_match('/(?:(\d+) days? )?(\d+):(\d{2}):(\d{2}) to go/', $s, $m)) $out['eta'] = (int)$m[1] * 86400 + (int)$m[2] * 3600 + (int)$m[3] * 60 + (int)$m[4];
+  return $out;
+}
+
+/* shred -v: "shred: <dev>: pass 1/2 (random)...12GiB/931GiB 1%" - the percentage of the pass that runs;
+   two passes (random, then zeros) count as one job. */
+function shive_progress_shred(array $sj): array {
+  $out = ['since' => (int)($sj['started'] ?? 0) ?: null, 'total' => ((int)($sj['size'] ?? 0) * (int)($sj['passes'] ?? 2)) ?: null, 'done' => 0, 'pct' => 0.0];
+  $file = RDX_VAR_PATH . '/run/shred.out';
+  $size = @filesize($file);
+  if (!$size) return $out;
+  $fh = @fopen($file, 'r');
+  if (!$fh) return $out;
+  if ($size > 4096) fseek($fh, -4096, SEEK_END);
+  $buf = (string)fread($fh, 4096); fclose($fh);
+  if (preg_match_all('#pass (\d+)/(\d+) \([^)]*\)\.\.\.\S+ (\d+)%#', $buf, $m, PREG_SET_ORDER)) {
+    $l = end($m);
+    $out['pct'] = min(99.9, round((((int)$l[1] - 1) * 100 + (int)$l[3]) / max(1, (int)$l[2]), 1));
+    if ($out['total']) $out['done'] = (int)round($out['total'] * $out['pct'] / 100);
+  }
   return $out;
 }

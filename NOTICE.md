@@ -2,8 +2,8 @@
 
 ## Icon
 
-The Shive logo (`icons/shive-color.png`, `icons/shive-line.png`, `icons/shive-128.png`, and the
-derived `images/shive.png` / `images/shive-line.png` used in the plugin itself) is based on:
+The Shive logo (`icons/shive-color.png`, `icons/shive-line.png` and the derived
+`images/shive.png` / `images/shive-line.png` used in the plugin itself) is based on:
 
 > **Cask** icon by [justicon](https://www.flaticon.com/authors/justicon) from
 > [www.flaticon.com](https://www.flaticon.com/free-icon/cask_2617498)

@@ -20,7 +20,7 @@ Markdown="false"
     </table>
   </div>
   <div id="b-tree" class="shive-panel" style="display:none">
-    <div class="shive-section-head"><h3><?=shive_t('Browse')?> <span id="b-tree-title" class="shive-mono"></span></h3><a class="shive-btn" onclick="Shive.br.restoreDialog('')"><i class="fa fa-undo"></i> <?=shive_t('Restore this folder…')?></a><a class="shive-btn" onclick="Shive.br.closeTree()"><?=shive_t('Close')?></a></div>
+    <div class="shive-section-head"><h3><?=shive_t('Browse')?> <span id="b-tree-title" class="shive-mono"></span></h3><a class="shive-btn" onclick="Shive.br.restoreHere()"><i class="fa fa-undo"></i> <?=shive_t('Restore this folder…')?></a><a class="shive-btn" onclick="Shive.br.closeTree()"><?=shive_t('Close')?></a></div>
     <div id="b-crumbs" class="shive-crumbs"></div>
     <table class="shive-table shive-compact"><thead><tr><th><?=shive_t('Name')?></th><th><?=shive_t('Size')?></th><th><?=shive_t('Modified')?></th><th></th></tr></thead><tbody id="b-tree-rows"></tbody></table>
   </div>

@@ -276,10 +276,14 @@ function shive_schedule_validate(array $s): array {
         . preg_replace('/^[^:]*:/', '', reset($clash)) . ' - use a different backup root for one of them';
     }
   }
-  if ($s['frequency'] === 'custom' && !preg_match('/^(\S+\s+){4}\S+$/', trim($s['cron'] ?? ''))) $e[] = 'custom cron needs 5 fields';
+  // The timing becomes a line of the cron file: every field is checked here, not only in the GUI.
+  foreach (shive_timing_errors($s) as $x) $e[] = $x;
   foreach (['local_target' => 'local', 'remote_target' => 'remote'] as $k => $label)
-    if (!empty($s[$k]['enabled']) && !empty($s[$k]['own_schedule']) && $s[$k]['frequency'] === 'custom'
-        && !preg_match('/^(\S+\s+){4}\S+$/', trim($s[$k]['cron'] ?? ''))) $e[] = "$label send: custom cron needs 5 fields";
+    if (!empty($s[$k]['enabled']) && !empty($s[$k]['own_schedule']))
+      foreach (shive_timing_errors($s[$k]) as $x) $e[] = "$label send: $x";
+  // receive options: -x <property> for each; they reach a shell command line
+  foreach ((array)($s['exclude_props'] ?? []) as $p)
+    if (!preg_match('/^[a-z][a-z0-9_.:-]{0,255}$/', (string)$p)) $e[] = "exclude property '$p': lower-case ZFS property names only";
   if (!empty($s['local_target']['enabled'])) {
     $t = $s['local_target']['dataset'];
     if ($t === '') $e[] = 'local target dataset required';
@@ -383,6 +387,21 @@ function shive_cron_expr(array $s): string {
     case 'monthly': return "$m $h " . max(1, min(28, (int)$s['monthday'])) . " * *";
     default:        return trim((string)$s['cron']);
   }
+}
+/* frequency, time, weekday, monthday and a custom cron expression of a schedule (or of a target's own
+   send schedule). A custom expression is five fields of cron's own characters - no newline, no shell. */
+function shive_timing_errors(array $s): array {
+  $e = [];
+  $f = (string)($s['frequency'] ?? '');
+  if (!in_array($f, ['hourly', 'daily', 'weekly', 'monthly', 'custom'], true)) return ['frequency must be hourly, daily, weekly, monthly or custom'];
+  if ($f === 'custom') {
+    if (!preg_match('#^[0-9A-Za-z*/,-]+( +[0-9A-Za-z*/,-]+){4}$#', trim((string)($s['cron'] ?? '')))) $e[] = 'custom cron needs 5 fields';
+    return $e;
+  }
+  if (!preg_match('/^([01]?[0-9]|2[0-3]):[0-5][0-9]$/', (string)($s['time'] ?? ''))) $e[] = 'time must be HH:MM';
+  if ($f === 'weekly' && !in_array((string)($s['weekday'] ?? ''), ['0', '1', '2', '3', '4', '5', '6'], true)) $e[] = 'weekday must be 0-6';
+  if ($f === 'monthly' && ((int)($s['monthday'] ?? 0) < 1 || (int)($s['monthday'] ?? 0) > 28)) $e[] = 'day of the month must be 1-28';
+  return $e;
 }
 function shive_interval_seconds(array $s): ?int {
   return ['hourly' => 3600, 'daily' => 86400, 'weekly' => 604800, 'monthly' => 2678400][$s['frequency']] ?? null;

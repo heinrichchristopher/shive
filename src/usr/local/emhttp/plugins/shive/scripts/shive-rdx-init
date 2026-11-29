@@ -128,18 +128,20 @@ Shares at setup time (see cartridge.json): ${*:-(none yet)}
 TXT
 }
 cmd_cartridge() {
-  local insp content cap epoch slot keys k before alt_busy prof shares_json
+  local insp content cap epoch slot keys k before alt_busy prof shares_json taken reg_err OLD_UUID OLD_CID
   # -------- precheck: nothing is touched before all of this passed
   rdx_valid_label() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,46}$ ]]; }
   rdx_valid_label "$LABEL" || die "--label: 1-47 characters, letters, digits and ._-"
   [ "$CONFIRM" = "$LABEL" ] || die "--confirm must repeat the label exactly - this erases the cartridge"
+  taken=$($SHIVE_CLI rdx-model | jq -r --arg l "$LABEL" '[.cartridges.cartridges[] | select(.state=="active" and (.label|ascii_downcase) == ($l|ascii_downcase)) | .id][0] // empty')
+  [ -z "$taken" ] || die "the label $LABEL is already used by the cartridge [$taken] - choose another one"
   [[ "$PROFILE" =~ ^[0-9a-f]{6}$ ]] || die "--profile <id> required"
   [ -n "$RDX_DOCK_BYID" ] || die "no RDX dock registered (dock-register)"
   rdx_lock_dock
   rdx_store_ok
   prof=$($SHIVE_CLI rdx-model | jq -ec --arg p "$PROFILE" '.profiles.profiles[$p] // empty') || die "unknown profile [$PROFILE]"
   rdx_read_secret || die "the profile's passphrase is expected on stdin"
-  rdx_pass_test "$RDX_KEYSTORE/verifiers/$PROFILE.luks" || { rdx_forget; echo "that is not the passphrase of profile '$(jq -r .name <<<"$prof")'" >&2; exit 2; }
+  rdx_pass_test "$RDX_KEYSTORE/verifiers/$PROFILE.luks" || { rdx_forget; echo "wrong passphrase for profile '$(jq -r .name <<<"$prof")'" >&2; exit 2; }
   insp=$(rdx_inspect); content=$(jq -r '.content // ""' <<<"$insp")
   [ "$(jq -r .present <<<"$insp")" = true ] || { rdx_forget; die "$(jq -r .reason <<<"$insp")"; }
   # an active cartridge is never overwritten here; a retired one may be set up again
@@ -152,11 +154,13 @@ cmd_cartridge() {
   alt_busy=$(zpool list -H -o name,altroot 2>/dev/null | awk -v a="$RDX_ALTROOT" '$2==a {print $1}')
   [ -z "$alt_busy" ] || { rdx_forget; die "pool $alt_busy is imported at $RDX_ALTROOT - export it first"; }
   if [ -d "$RDX_ALTROOT" ] && [ -n "$(ls -A "$RDX_ALTROOT" 2>/dev/null)" ]; then rdx_forget; die "$RDX_ALTROOT is not empty"; fi
+  OLD_UUID=$(jq -r '.luks_uuid // empty' <<<"$insp")   # the container being erased: its key file and header backups go with it
+  OLD_CID=$(jq -r 'select(.content == "registered") | .cartridge // empty' <<<"$insp")   # a retired cartridge being reused
   CID=$($SHIVE_CLI rdx-new-id) || { rdx_forget; die "cannot allocate an id"; }
   shares_json=$(printf '%s\n' "${SHARES[@]}" | jq -Rsc 'split("\n")|map(select(length>0))')
   REG=$(jq -nc --arg id "$CID" --arg l "$LABEL" --arg p "$PROFILE" --argjson c "$cap" --argjson s "$shares_json" --argjson n "$NEWSHARES" \
         '{cartridge:{id:$id, label:$l, luks_uuid:"", profile:$p, capacity:$c, passphrase_slot:1, keyfile_slot:0}, shares:$s, new_shares:$n}')
-  $SHIVE_CLI rdx-cart-register --dry-run <<<"$REG" || { rdx_forget; die "the setup would leave the configuration invalid - nothing was changed"; }
+  reg_err=$($SHIVE_CLI rdx-cart-register --dry-run <<<"$REG" 2>&1 >/dev/null) || { rdx_forget; die "the setup would leave the configuration invalid - nothing was changed: $(paste -sd';' <<<"$reg_err" | sed 's/;/; /g')"; }
   DEV=$(rdx_dock_dev); MAP="rdx-$CID"; POOL="rdx-$CID"
   [ ! -e "/dev/mapper/$MAP" ] || { rdx_forget; die "/dev/mapper/$MAP already exists"; }
 
@@ -226,6 +230,11 @@ cmd_cartridge() {
   POOL_CREATED=0
   $SHIVE_CLI rdx-cart-register <<<"$REG" || exit 1
   DONE=1; trap - EXIT
+  [ -z "$OLD_UUID" ] || [ "$OLD_UUID" = "$UUID" ] || rdx_drop_stale_keys "$OLD_UUID"
+  # the retired record said "data kept - its passphrase still opens it": not true any more
+  if [ -n "$OLD_CID" ] && [ "$($SHIVE_CLI rdx-cart-get "$OLD_CID" | jq -r '.wipe')" = "" ]; then
+    jq -nc --arg id "$OLD_CID" '{id:$id, wipe:"quick"}' | $SHIVE_CLI rdx-cart-update || log "could not update the record of the reused cartridge [$OLD_CID]"
+  fi
   rm -f "$STATE"
   rdx_audit cart-init cartridge="$CID" label="$LABEL" luks_uuid="$UUID" profile="$PROFILE"
   log "cartridge $LABEL [$CID] set up (LUKS $UUID, pool $POOL)"

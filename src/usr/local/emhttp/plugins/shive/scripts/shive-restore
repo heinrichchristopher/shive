@@ -105,7 +105,9 @@ cmd_dataset() {
   source "$(dirname "$0")/lib/guard-docker.sh"
   state_init "restore-$(sanitize "$ds")"
   state_set '.containers=$c' --argjson c "$($SHIVE_CLI linked-dataset "$ds")"
-  trap 'guard_resume; exit' EXIT INT TERM
+  # on every way out: containers back up, then the run state is retired (*.done.json, like a backup
+  # run's) - left behind it would be taken for a crashed run and recorded on the flash
+  trap 'guard_resume; mv -f "$STATE_FILE" "${STATE_FILE%.json}.done.json" 2>/dev/null; exit' EXIT INT TERM
   guard_quiesce || die "could not stop linked containers - restore aborted"
   # Safety snapshot before anything destructive (own mini-retention) - copy-back only.
   # `zfs rollback -r` destroys EVERY snapshot and bookmark newer than its target, so a pre-restore
@@ -136,7 +138,7 @@ cmd_dataset() {
   done
   trap - EXIT INT TERM
   guard_resume || rc=2
-  mv "$STATE_FILE" "$STATE_FILE.done" 2>/dev/null
+  mv -f "$STATE_FILE" "${STATE_FILE%.json}.done.json" 2>/dev/null
   local undo="pre-restore snapshot $pre kept"
   [ "$METHOD" = rollback ] && undo="no undo point (rollback destroys newer snapshots and bookmarks); replication of $ds may need a reset"
   [ $rc = 0 ] && notify normal "Shive: dataset restore done" "$ds restored to $snap ($METHOD); $undo" \

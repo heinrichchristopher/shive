@@ -20,18 +20,21 @@ datasets from the WebGUI. Its RDX module adds an offline copy: encrypted removab
 that are backed up when you insert them and then go back into the cupboard.
 
 **Development.** Built in close collaboration with Claude (Anthropic). Architecture decisions,
-all testing on real hardware (a live Unraid 7.3.2 box with real ZFS pools and Docker containers),
-and every design and security call were mine; Claude wrote code under that direction, ran an
-extensive regression suite against a stateful simulator, and went through six dedicated QC passes.
+all testing on real hardware (a live Unraid 7.3.2 box with real ZFS pools and Docker containers,
+and an Unraid 7.4 test server with a real RDX dock), and every design and security call were mine;
+Claude wrote code under that direction, ran an extensive regression suite against a stateful
+simulator, and went through several dedicated QC passes and a full code review.
 
 ---
 
 ## Contents
 
 - [Why Shive](#why-shive)
+- [Screenshots](#screenshots)
 - [Installation](#installation)
 - [Features](#features)
   - [Schedules](#schedules)
+  - [Exclusions](#exclusions)
   - [Snapshot naming and schedule ID](#snapshot-naming-and-schedule-id)
   - [Docker awareness](#docker-awareness)
   - [Replication](#replication)
@@ -67,13 +70,45 @@ fills that gap, with three things it particularly cares about:
 
 ---
 
+## Screenshots
+
+Taken from a test server with demo data (Unraid 7.4, English language; with Unraid's German
+language pack everything is German - see [README.de.md](README.de.md#bildschirmfotos)).
+
+**Schedules** - one card per schedule: when it runs, what it snapshots, where it copies to.
+
+![Schedules](docs/images/en/schedules.png)
+
+**RDX** - a cartridge being backed up, with its progress; the share list says which snapshot each
+share is read from.
+
+![RDX tab with a running backup](docs/images/en/rdx.png)
+
+**Dashboard tile** - every schedule and cartridge at a glance, with the overall traffic light and
+the progress of what is running.
+
+![Dashboard tile](docs/images/en/tile.png)
+
+**Snapshots & Restore** - the snapshots of a dataset; ★ keeps one for good, the folder icon opens
+it for browsing and restoring.
+
+![Snapshots & Restore](docs/images/en/browser.png)
+
+**History & Logs** and **Keyring** (key store checks, passphrase profiles, the keys of every
+cartridge):
+
+![History & Logs](docs/images/en/history.png)
+![Keyring](docs/images/en/keyring.png)
+
+---
+
 ## Installation
 
 Via Unraid's Plugins page, using the URL above.
 
 For a local test without a GitHub release (`build.sh` needs GNU/Linux tools - `md5sum`, GNU `sed`,
-`xmllint`, `python3`; on macOS build in the container described under [Releasing](#releasing) first,
-the rest is the same):
+`xmllint`, `python3`; without them, build in the container described under [Releasing](#releasing)
+first, the rest is the same):
 
 ```bash
 ./build.sh                                   # builds the .txz, validates and updates shive.plg,
@@ -308,6 +343,10 @@ out of reach of ransomware, a broken pool or a mistake that already reached ever
 - **Robust**: an array stop, a pulled cartridge or a crash in the middle of a backup are cleaned up
   (watchdog, marker, rescue on the next insertion); shares can be spread over a set of cartridges;
   reminders for cartridges that were not inserted for a while.
+- **Retiring**: when a cartridge is taken out of service you choose what becomes of its data -
+  keep it (the passphrase still opens it), make it unreadable (erase the encryption header), or
+  overwrite it completely in the background (`shred`, only ever on the registered dock, stopped at
+  once if the medium is changed).
 
 Setup, the run in detail, restore and settings: [docs/RDX.md](docs/RDX.md).
 
@@ -333,6 +372,9 @@ container:
 | Send skipped, pruning failed | warning |
 | Snapshot failed | alert |
 | **Container failed to restart** | alert, with its own event name for filtering |
+
+**History & Logs** lists every run with its log, the RDX backup runs and the logs of RDX setup and
+retiring, the keyring and the overwriting of cartridges.
 
 ### Language
 
@@ -399,7 +441,7 @@ shive-recover [--quiet]
 shive-discover [--refresh]
 
 shive-rdx-run [--no-eject] | release | eject | recover | remind   # RDX - see docs/RDX.md
-shive-rdx-init | shive-rdx-keys | shive-rdx-retire …
+shive-rdx-init | shive-rdx-keys | shive-rdx-retire | shive-rdx-shred …
 ```
 
 `--dry-run` logs every command that would change something, without running it.
@@ -475,7 +517,7 @@ More detail in [`docs/TESTING.md`](docs/TESTING.md).
 
 Unraid 7.2 or newer (responsive WebGUI structure, ZFS 2.3). Binaries used: `zfs`, `zpool`, `jq`,
 `docker`, `php`, `rsync`, `flock`, `findmnt`, and for RDX `cryptsetup`, `sgdisk`, `mkfs.exfat`,
-`at` - all included with Unraid.
+`blkid`, `at`, `shred` - all included with Unraid.
 
 ---
 
@@ -501,14 +543,14 @@ src/usr/local/emhttp/plugins/shive/
   scripts/shive-snapshot        manual per-snapshot flag/unflag/destroy
   scripts/shive-restore         stage / file / dataset / DR restore
   scripts/shive-recover         crash safety net, clone + log/state housekeeping
-  scripts/shive-rdx-{run,init,keys,retire,trigger}   RDX backup run, setup, keys, retire, udev hook
+  scripts/shive-rdx-{run,init,keys,retire,shred,trigger}   RDX backup run, setup, keys, retire, overwrite, udev hook
   scripts/lib/{common,guard-none,guard-docker,rdx}.sh
   event/{started,docker_started,stopping_svcs,unmounting_disks}   Unraid array lifecycle hooks
 docs/RDX.md                     the RDX module for users: setup, run, restore, settings
-docs/ARCHITECTURE.md            design, decisions and every bug found along the way
-docs/TESTING.md                 manual tests on a live box, RDX on the production server, verification log
-test/                           stateful zfs/docker/ssh simulator + the regression suite
-icons/                          logo sources (colour = plugin manager/README, line-art = Settings page + dashboard tile)
+docs/ARCHITECTURE.md            how it works, the rules per subsystem, decisions, bug log
+docs/TESTING.md                 manual tests on a live box, RDX on a server with a dock, what was verified
+test/                           regression suite + stateful simulator (zfs, docker, ssh, RDX dock) - see test/README.md
+icons/                          logo sources (colour = README, line-art = source of the plugin's images)
 ```
 
 ---
@@ -552,22 +594,19 @@ The logo is the "Cask" icon by [justicon](https://www.flaticon.com/authors/justi
 
 ## Contributing / running the tests
 
-`bash test/run.sh` runs the regression suite against a stateful ZFS/docker/ssh simulator - no Unraid
-and no real pools required. It needs `php-cli`, `jq`, `rsync`, `python3` and `pkill` (from `procps`),
-and should be run as root in a throwaway container, since it writes under `/boot`, `/var` and `/mnt`.
-CI runs it on every push.
-
-Run it in a *copy* of the checkout: the suite patches files in `test/` in place, and on a
-bind-mounted working tree that left `test/docker` modified (file mode). For example with Podman:
+`bash test/run.sh` runs the regression suite against a stateful simulator of ZFS, Docker, SSH and
+an RDX dock - no Unraid, no real pools and no dock required. It needs `php-cli`, `jq`, `rsync`,
+`python3` and `pkill` (from `procps`), and must run as root in a throwaway container, in a *copy*
+of the checkout: it writes under `/boot`, `/var` and `/mnt` and patches `test/docker` in place.
+CI runs it on every push. For example with Podman (`label=disable` only matters on SELinux hosts):
 
 ```bash
-podman run --rm -v "$PWD":/src:ro docker.io/library/ubuntu:24.04 bash -c '
+podman run --rm --security-opt label=disable -v "$PWD":/src:ro docker.io/library/ubuntu:24.04 bash -c '
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq && apt-get install -y -qq php-cli jq libxml2-utils shellcheck rsync python3 procps >/dev/null
-cp -a /src /work && cd /work
-PATH=$PWD/test:$PATH bash test/run.sh'
+apt-get update -qq && apt-get install -y -qq php-cli jq rsync python3 procps >/dev/null
+cp -a /src /work && cd /work && bash test/run.sh'
 ```
 
-Known: under Podman (macOS and Linux) the test "dataset restore rsync rc=0, .zfs preserved" fails,
-because `rsync -X` cannot set `security.selinux` extended attributes in the container (rsync exits
-with code 23). The restored content is correct. Check the name of a failing test before assuming a regression.
+Known: under Podman the check "dataset restore rsync rc=0, .zfs preserved" fails, because `rsync -X`
+cannot set `security.selinux` extended attributes in the container; the restored content is
+correct. Details, helpers and the fakes: [test/README.md](test/README.md).

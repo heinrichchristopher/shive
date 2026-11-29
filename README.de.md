@@ -22,18 +22,21 @@ Schrank wandern.
 
 **Entwicklung.** Entstanden in enger Zusammenarbeit mit Claude (Anthropic). Architekturentscheidungen,
 sämtliche Tests auf echter Hardware (eine produktive Unraid-7.3.2-Box mit echten ZFS-Pools und
-Docker-Containern) sowie jede Design- und Sicherheitsentscheidung lagen bei mir; Claude hat den
-Code unter dieser Anleitung geschrieben, eine umfangreiche Regressionssuite gegen
-einen zustandsbehafteten Simulator laufen lassen und sechs eigene QC-Runden durchgeführt.
+Docker-Containern sowie ein Unraid-7.4-Testserver mit echtem RDX-Dock) und jede Design- und
+Sicherheitsentscheidung lagen bei mir; Claude hat den Code unter dieser Anleitung geschrieben, eine
+umfangreiche Regressionssuite gegen einen zustandsbehafteten Simulator laufen lassen und mehrere
+QC-Runden sowie ein vollständiges Code-Review durchgeführt.
 
 ---
 
 ## Inhalt
 
 - [Warum Shive](#warum-shive)
+- [Bildschirmfotos](#bildschirmfotos)
 - [Installation](#installation)
 - [Funktionen](#funktionen)
   - [Zeitpläne](#zeitpläne)
+  - [Ausnahmen](#ausnahmen)
   - [Snapshot-Benennung und Schedule-ID](#snapshot-benennung-und-schedule-id)
   - [Docker-Awareness](#docker-awareness)
   - [Replikation](#replikation)
@@ -49,6 +52,8 @@ einen zustandsbehafteten Simulator laufen lassen und sechs eigene QC-Runden durc
 - [Erstes Einrichten – empfohlenes Vorgehen](#erstes-einrichten--empfohlenes-vorgehen)
 - [Bekannte Einschränkungen](#bekannte-einschränkungen)
 - [Voraussetzungen](#voraussetzungen)
+- [Drittanbieter-Inhalte](#drittanbieter-inhalte)
+- [Weitere Dokumentation](#weitere-dokumentation)
 
 ---
 
@@ -67,12 +72,43 @@ und Replikation. Shive schließt diese Lücke und legt besonderen Wert auf drei 
 
 ---
 
+## Bildschirmfotos
+
+Aufgenommen auf einem Testserver mit Demodaten (Unraid 7.4 mit deutschem Sprachpaket).
+
+**Zeitpläne** – eine Karte je Zeitplan: wann er läuft, was er sichert, wohin er kopiert.
+
+![Zeitpläne](docs/images/de/schedules.png)
+
+**RDX** – eine Kassette wird gerade gesichert, mit Fortschritt; die Freigabenliste sagt, aus
+welchem Snapshot jede Freigabe gelesen wird.
+
+![RDX-Reiter mit laufender Sicherung](docs/images/de/rdx.png)
+
+**Dashboard-Kachel** – alle Zeitpläne und Kassetten auf einen Blick, mit Gesamtampel und dem
+Fortschritt dessen, was gerade läuft.
+
+![Dashboard-Kachel](docs/images/de/tile.png)
+
+**Snapshots & Wiederherstellung** – die Snapshots eines Datasets; ★ behält einen dauerhaft, das
+Ordnersymbol öffnet ihn zum Durchsehen und Zurückholen.
+
+![Snapshots & Wiederherstellung](docs/images/de/browser.png)
+
+**Verlauf & Logs** und **Schlüsselbund** (Prüfungen der Schlüsselablage, Passphrase-Profile, die
+Schlüssel jeder Kassette):
+
+![Verlauf & Logs](docs/images/de/history.png)
+![Schlüsselbund](docs/images/de/keyring.png)
+
+---
+
 ## Installation
 
 Über die Plugins-Seite von Unraid mit der oben genannten URL.
 
 Für einen lokalen Test ohne GitHub-Release (`build.sh` braucht GNU/Linux-Werkzeuge – `md5sum`,
-GNU-`sed`, `xmllint`, `python3`; unter macOS zuerst im Container bauen, siehe README.md, Abschnitt
+GNU-`sed`, `xmllint`, `python3`; ohne diese zuerst im Container bauen, siehe README.md, Abschnitt
 „Releasing" – der Rest bleibt gleich):
 
 ```bash
@@ -318,6 +354,10 @@ erreicht hat.
 - **Robust**: Array-Stopp, gezogene Kassette oder Absturz mitten in der Sicherung werden
   aufgeräumt (Wächter, Markierung, Rettung beim nächsten Einlegen); Freigaben lassen sich über
   einen Kassettensatz verteilen; Erinnerung an Kassetten, die lange nicht eingelegt wurden.
+- **Ausmustern**: Wird eine Kassette außer Dienst gestellt, bestimmst du, was aus ihren Daten wird –
+  behalten (die Passphrase öffnet sie weiterhin), unlesbar machen (Verschlüsselungs-Header löschen)
+  oder im Hintergrund vollständig überschreiben (`shred`, nur auf dem registrierten Dock, sofortiger
+  Abbruch, wenn das Medium gewechselt wird).
 
 Einrichtung, Ablauf im Detail, Wiederherstellung und Einstellungen: [docs/RDX.md](docs/RDX.md)
 (englisch).
@@ -345,6 +385,9 @@ Dataset oder Container:
 | Übertragung übersprungen, Aufräumen fehlgeschlagen | Warnung |
 | Snapshot fehlgeschlagen | Alarm |
 | **Container ließ sich nicht neu starten** | Alarm, eigener Ereignisname zum Filtern |
+
+**Verlauf & Logs** zeigt jeden Lauf mit seinem Log, die RDX-Sicherungsläufe und die Logs von
+RDX-Einrichtung und -Ausmustern, Schlüsselbund und dem Überschreiben von Kassetten.
 
 ### Sprache
 
@@ -406,12 +449,13 @@ shive-send --sched <id> --from pool/ds@snap \
 shive-prune --sched <id> --location source|local|remote --dataset <ds> \
             [--target ssh://…] [--recursive] [--dry-run] [--json]
 
-shive-restore stage|unstage|file|dataset|dr …
+shive-snapshot flag|unflag|destroy --snapshot <ds@snap> [--target …] [--recursive] [--yes] [--dry-run]
+shive-restore stage|unstage|file|dataset|dr …          (siehe Kopf des Skripts)
 shive-recover [--quiet]
 shive-discover [--refresh]
 
 shive-rdx-run [--no-eject] | release | eject | recover | remind   # RDX – siehe docs/RDX.md
-shive-rdx-init | shive-rdx-keys | shive-rdx-retire …
+shive-rdx-init | shive-rdx-keys | shive-rdx-retire | shive-rdx-shred …
 ```
 
 `--dry-run` protokolliert jeden verändernden Befehl, ohne ihn auszuführen.
@@ -488,7 +532,7 @@ Ausführlicher in [`docs/TESTING.md`](docs/TESTING.md).
 
 Unraid ab 7.2 (angepasste WebGUI-Struktur, ZFS 2.3). Verwendete Programme:
 `zfs`, `zpool`, `jq`, `docker`, `php`, `rsync`, `flock`, `findmnt`, für RDX zusätzlich
-`cryptsetup`, `sgdisk`, `mkfs.exfat`, `at` – alle in Unraid enthalten.
+`cryptsetup`, `sgdisk`, `mkfs.exfat`, `blkid`, `at`, `shred` – alle in Unraid enthalten.
 
 ---
 
@@ -502,5 +546,6 @@ Lizenz (Namensnennung erforderlich) – siehe [NOTICE.md](NOTICE.md).
 
 - [`docs/RDX.md`](docs/RDX.md) – das RDX-Modul: Einrichtung, Ablauf, Wiederherstellung, Einstellungen
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) – Aufbau, Entwurfsentscheidungen, behobene Fehler
-- [`docs/TESTING.md`](docs/TESTING.md) – ausführliche Testanleitung für ein Live-System
-- [`test/README.md`](test/README.md) – Simulationsumgebung für Regressionstests
+- [`docs/TESTING.md`](docs/TESTING.md) – Testanleitung für ein Live-System und einen Server mit RDX-Dock
+- [`test/README.md`](test/README.md) – Regressionssuite und Simulator
+- [README.md](README.md) (englisch) – zusätzlich Repository-Aufbau, Release-Ablauf und wie man die Tests startet

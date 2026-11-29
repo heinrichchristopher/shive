@@ -4,11 +4,26 @@
 declare(strict_types=1);
 require_once __DIR__ . '/config.php';
 
+/* An RDX cartridge's pool (rdx-<cartridge id>, imported with an altroot only while it is open) is
+   not a pool of this server: it never appears in the dataset lists - no schedule, snapshot browser
+   or share source may pick it up while a backup or a restore has it open. */
+function zfs_rdx_pools(): array {
+  static $p = null;
+  if ($p !== null) return $p;
+  $p = [];
+  foreach (explode("\n", shive_run('zpool list -H -o name,altroot')) as $l) {
+    [$n, $alt] = array_pad(explode("\t", $l), 2, '-');
+    if (preg_match('/^rdx-[0-9a-f]{6}$/', $n) && $alt !== '-' && $alt !== '') $p[$n] = true;
+  }
+  return $p;
+}
+function zfs_is_rdx(string $name): bool { return isset(zfs_rdx_pools()[explode('/', $name)[0]]); }
 function zfs_pools(): array {
   $out = [];
   foreach (explode("\n", shive_run('zpool list -H -o name,health,size,free')) as $l) {
     if ($l === '') continue;
     [$n, $h, $s, $f] = array_pad(preg_split('/\t/', $l), 4, '');
+    if (zfs_is_rdx($n)) continue;
     $out[$n] = ['name' => $n, 'health' => $h, 'size' => $s, 'free' => $f];
   }
   return $out;
@@ -18,6 +33,7 @@ function zfs_datasets(): array {
   foreach (explode("\n", shive_run('zfs list -H -t filesystem -o name,mountpoint,mounted,used,avail,encryption -s name')) as $l) {
     if ($l === '') continue;
     [$n, $mp, $m, $u, $a, $e] = array_pad(preg_split('/\t/', $l), 6, '');
+    if (zfs_is_rdx($n)) continue;
     $out[$n] = ['name' => $n, 'mountpoint' => $mp, 'mounted' => $m === 'yes', 'used' => $u, 'avail' => $a, 'encrypted' => $e !== 'off'];
   }
   return $out;

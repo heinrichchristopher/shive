@@ -102,6 +102,8 @@ php &emhttp;/include/cli.php titles-remove 2>/dev/null || true
 # RDX: no trigger without the plugin; a running backup is stopped, its finalize closes the cartridge
 rm -f /etc/udev/rules.d/99-shive-rdx.rules; udevadm control --reload-rules 2>/dev/null || true
 pkill -TERM -f "&emhttp;/scripts/shive-rdx-run" 2>/dev/null &amp;&amp; sleep 5
+# an overwrite of a retired cartridge is stopped as well (its record says "incomplete"; start it again after reinstalling)
+pkill -TERM -f "&emhttp;/scripts/shive-rdx-shred worker" 2>/dev/null &amp;&amp; sleep 3
 # stop running jobs gracefully
 pkill -TERM -f "&emhttp;/scripts/shive-run" 2>/dev/null || true
 sleep 2
