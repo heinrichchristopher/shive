@@ -1,25 +1,44 @@
-/* shive – dashboard tile refresh (loaded by ShiveDashboard.page) */
+/* shive – dashboard tile refresh (loaded by ShiveDashboard.page, after shive.js and the catalog) */
 (function () {
   var icons = { ok: 'fa-check-circle', warning: 'fa-exclamation-triangle', error: 'fa-times-circle' };
-  function esc(s) { return $('<div>').text(s == null ? '' : s).html(); }
-  function ago(t) { if (!t) return '–'; var d = (Date.now() - new Date(t)) / 1000; if (d < 60) return Math.round(d) + 's ago'; if (d < 3600) return Math.round(d / 60) + 'm ago'; if (d < 86400) return Math.round(d / 3600) + 'h ago'; return Math.round(d / 86400) + 'd ago'; }
+  var U = Shive.util, t = U.t, N = U.N, esc = U.esc;
+  var WORDS = { brake: N('brake'), nospace: N('no space'), error: N('error'), interrupted: N('interrupted'), local: N('local'), remote: N('remote') };
+  function w(s) { return t(WORDS[s] || s); }   // run/send status words are marked in shive.js
+  function ago(d) {
+    if (!d) return '–';
+    var s = (Date.now() - new Date(d)) / 1000;
+    if (s < 60) return t('%ds ago', Math.round(s)); if (s < 3600) return t('%dm ago', Math.round(s / 60)); if (s < 86400) return t('%dh ago', Math.round(s / 3600));
+    return t('%dd ago', Math.round(s / 86400));
+  }
   function render(st) {
     $('#shive-tile-health').attr('class', 'shive-health-' + st.health).html('<i class="fa ' + icons[st.health] + '"></i>');
-    if (!st.schedules.length) { $('#shive-tile-body').html('<span class="shive-meta">No schedules yet – <a href="/Settings/Shive">create one</a>.</span>'); return; }
+    if (!st.schedules.length && !(st.rdx && st.rdx.cartridges.length)) { $('#shive-tile-body').html('<span class="shive-meta">' + esc(t('No schedules yet.')) + ' <a href="/Settings/Shive">' + esc(t('Create one')) + '</a></span>'); return; }
     var h = '';
     st.schedules.forEach(function (s) {
       var l = s.last, m = [];
-      if (s.running) m.push('running: ' + s.running.phase);
+      if (s.running) m.push(t('running'));   // the progress bar below says what it is doing
       else if (l) {
-        m.push(l.status + ' ' + ago(l.finished));
-        $.each(l.sends || {}, function (k, v) { m.push(k + ': ' + (v.status === 'ok' ? 'ok ' + ago(v.finished) : v.status)); });
-        if (l.resume_failed && l.resume_failed.length) m.push('DOWN: ' + l.resume_failed.join(','));
-        else if (s.docker_aware && l.containers && l.containers.length) m.push(l.containers.length + ' containers');
-      } else m.push('never ran');
-      h += '<div class="shive-row"><span><i class="fa ' + icons[s.health] + ' shive-health-' + s.health + '"></i> <a href="/Settings/Shive">' + esc(s.name) + '</a>' + (s.enabled ? '' : ' <span class="shive-meta">(disabled)</span>') + '</span><span class="shive-meta">' + esc(m.join(' · ')) + '</span></div>';
+        m.push(w(l.status) + ' ' + ago(l.finished));
+        $.each(l.sends || {}, function (k, v) { m.push(w(k) + ': ' + (v.status === 'ok' ? w('ok') + ' ' + ago(v.finished) : w(v.status))); });
+        if (l.resume_failed && l.resume_failed.length) m.push(t('DOWN: %s', l.resume_failed.join(',')));
+        else if (s.docker_aware && l.containers && l.containers.length) m.push(t('%d containers', l.containers.length));
+      } else m.push(t('never ran'));
+      h += '<div class="shive-row"><span><i class="fa ' + icons[s.health] + ' shive-health-' + s.health + '"></i> <a href="/Settings/Shive">' + esc(s.name) + '</a>' + (s.enabled ? '' : ' <span class="shive-meta">' + esc(t('(disabled)')) + '</span>') + '</span><span class="shive-meta">' + esc(m.join(' · ')) + '</span></div>' +
+        '<div data-prog-for="sched:' + esc(s.id) + '"></div>';
     });
+    if (st.rdx && st.rdx.cartridges.length) {
+      h += '<div class="shive-row"><span><b>RDX</b>' + (st.rdx.enabled ? '' : ' <span class="shive-meta">' + esc(t('(automatic backup off)')) + '</span>') + '</span><span></span></div>';
+      st.rdx.cartridges.forEach(function (c) {
+        var m = c.running ? t('backing up now') : (c.last_success ? t('backup %s', ago(new Date(c.last_success * 1000))) : t('no backup yet'));
+        if (!c.running && c.status && ['brake', 'nospace', 'error', 'interrupted'].indexOf(c.status) >= 0) m += ' · ' + w(c.status);
+        if (c.fill_pct != null) m += ' · ' + t('%s % full', c.fill_pct);
+        h += '<div class="shive-row"><span><i class="fa ' + icons[c.health] + ' shive-health-' + c.health + '"></i> ' + esc(c.label) + '</span><span class="shive-meta">' + esc(m) + '</span></div>' +
+          '<div data-prog-for="rdx:' + esc(c.id) + '"></div>';
+      });
+    }
     $('#shive-tile-body').html(h);
+    Shive.prog.set(st.progress);   // the bars of running jobs; Shive.prog polls them while they run
   }
-  function refresh() { $.getJSON('/plugins/shive/include/api.php?op=status', render).fail(function () { $('#shive-tile-body').html('<span class="shive-meta">status unavailable</span>'); }); }
-  $(function () { refresh(); setInterval(refresh, 30000); });
+  function refresh() { $.getJSON('/plugins/shive/include/api.php?op=status', render).fail(function () { $('#shive-tile-body').html('<span class="shive-meta">' + esc(t('status unavailable')) + '</span>'); }); }
+  $(function () { refresh(); setInterval(refresh, 30000); Shive.prog.watch(refresh); });
 })();

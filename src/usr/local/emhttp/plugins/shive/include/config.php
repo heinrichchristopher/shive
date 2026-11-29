@@ -1,6 +1,7 @@
 <?php
 /* shive – configuration, schedules, cron generation, status aggregation. */
 declare(strict_types=1);
+require_once __DIR__ . '/i18n.php';
 
 const SHIVE_PLG     = '/boot/config/plugins/shive';
 const SHIVE_VAR     = '/var/local/shive';
@@ -14,6 +15,15 @@ const SHIVE_CFG_DEFAULTS = [
 
 /* Unraid's session CSRF token from var.ini. RAW scanner: PHP 8.3's default INI scanner
    rejects some var.ini values and then returns false for the whole file. */
+/* URL of a shipped asset with a cache-buster that changes when the file does. NOT the mtime: the
+   package is built reproducibly with every mtime zeroed, so ?v=<mtime> was always ?v=0 and (with
+   Last-Modified 1970) browsers kept the old js/css across updates - the dashboard tile kept running
+   the previous version's script. The content hash is stable per build and different per change. */
+function shive_asset(string $rel): string {
+  $f = dirname(__DIR__) . '/' . $rel;
+  return '/plugins/shive/' . $rel . '?v=' . (is_file($f) ? substr(md5_file($f), 0, 10) : '0');
+}
+
 function shive_csrf_token(): string {
   $v = @parse_ini_file('/var/local/emhttp/var.ini', false, INI_SCANNER_RAW) ?: [];
   return trim((string)($v['csrf_token'] ?? ''), "\"' ");
@@ -100,10 +110,22 @@ function shive_tag_prefix(array $s): string { return 'shive-' . $s['id'] . '-'; 
    copy would survive a config change (e.g. an old cron_expr after the frequency was edited).
    One definition, used by every path that persists a schedule. */
 function shive_strip_derived(array $s): array {
-  unset($s['tag_prefix'], $s['cron_expr'], $s['spec'],
+  // protected datasets are re-added on every load; never persist them, whatever the GUI sends back
+  if (isset($s['exclude_datasets']) && is_array($s['exclude_datasets']))
+    $s['exclude_datasets'] = array_values(array_diff($s['exclude_datasets'], shive_protected_datasets()));
+  unset($s['tag_prefix'], $s['cron_expr'], $s['spec'], $s['exclude_auto'],
         $s['local_target']['cron_expr'], $s['remote_target']['cron_expr'], $s['remote_target']['spec'],
         $s['local_target']['exclude_effective'], $s['remote_target']['exclude_effective']);
   return $s;
+}
+/* Datasets no schedule may ever snapshot or replicate: the RDX key store (keyfiles must not travel
+   into snapshots or to an SSH host). Read straight from rdx.cfg so config.php does not depend on
+   rdx.php. A recursive schedule above one gets it as a derived exclusion (shive_schedule_load);
+   a schedule ON it, or inside it, is rejected (shive_schedule_validate). */
+function shive_protected_datasets(): array {
+  $c = @parse_ini_file(SHIVE_PLG . '/rdx/rdx.cfg', false, INI_SCANNER_RAW) ?: [];
+  $d = trim((string)($c['KEYSTORE_DATASET'] ?? ''), "'\" ");
+  return $d !== '' ? [$d] : [];
 }
 function shive_valid_id(string $id): bool { return (bool)preg_match('/^[0-9a-f]{6}$/', $id); }
 function shive_new_id(): string {
@@ -152,6 +174,10 @@ function shive_schedule_load(string $id): ?array {
     $s['created'] = @filemtime(shive_schedule_file($id)) ?: time();
     shive_atomic_write(shive_schedule_file($id), json_encode(shive_strip_derived($s), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n");
   }
+  $s['exclude_auto'] = [];
+  if ($s['recursive']) foreach (shive_protected_datasets() as $p)
+    foreach ($s['datasets'] as $src)
+      if (str_starts_with($p, $src . '/') && !in_array($p, $s['exclude_datasets'], true)) { $s['exclude_datasets'][] = $p; $s['exclude_auto'][] = $p; }
   $s['tag_prefix'] = shive_tag_prefix($s);
   $r = $s['remote_target'];
   $s['remote_target']['spec'] = $r['host'] !== '' ? sprintf('ssh://%s@%s:%d/%s', $r['user'] ?: 'root', $r['host'], (int)($r['port'] ?: 22), $r['dataset']) : '';
@@ -201,6 +227,8 @@ function shive_schedule_validate(array $s): array {
   if (!shive_valid_name($s['name'] ?? '')) $e[] = 'name: 1-64 characters, no control characters';
   if (empty($s['datasets'])) $e[] = 'at least one dataset required';
   foreach ($s['datasets'] as $d) if (!$isDataset($d)) $e[] = "invalid dataset '$d'";
+  foreach (shive_protected_datasets() as $p) foreach ($s['datasets'] as $d)
+    if ($d === $p || str_starts_with($d, $p . '/')) $e[] = "'$d' is the RDX key store - keyfiles must never be snapshotted or replicated";
   // Exclusions must be shaped like datasets AND actually sit below one of the sources - otherwise a
   // typo silently excludes nothing, which is the failure mode you'd never notice until a restore.
   $under = function (string $x) use ($s) {
@@ -248,10 +276,14 @@ function shive_schedule_validate(array $s): array {
         . preg_replace('/^[^:]*:/', '', reset($clash)) . ' - use a different backup root for one of them';
     }
   }
-  if ($s['frequency'] === 'custom' && !preg_match('/^(\S+\s+){4}\S+$/', trim($s['cron'] ?? ''))) $e[] = 'custom cron needs 5 fields';
+  // The timing becomes a line of the cron file: every field is checked here, not only in the GUI.
+  foreach (shive_timing_errors($s) as $x) $e[] = $x;
   foreach (['local_target' => 'local', 'remote_target' => 'remote'] as $k => $label)
-    if (!empty($s[$k]['enabled']) && !empty($s[$k]['own_schedule']) && $s[$k]['frequency'] === 'custom'
-        && !preg_match('/^(\S+\s+){4}\S+$/', trim($s[$k]['cron'] ?? ''))) $e[] = "$label send: custom cron needs 5 fields";
+    if (!empty($s[$k]['enabled']) && !empty($s[$k]['own_schedule']))
+      foreach (shive_timing_errors($s[$k]) as $x) $e[] = "$label send: $x";
+  // receive options: -x <property> for each; they reach a shell command line
+  foreach ((array)($s['exclude_props'] ?? []) as $p)
+    if (!preg_match('/^[a-z][a-z0-9_.:-]{0,255}$/', (string)$p)) $e[] = "exclude property '$p': lower-case ZFS property names only";
   if (!empty($s['local_target']['enabled'])) {
     $t = $s['local_target']['dataset'];
     if ($t === '') $e[] = 'local target dataset required';
@@ -356,6 +388,21 @@ function shive_cron_expr(array $s): string {
     default:        return trim((string)$s['cron']);
   }
 }
+/* frequency, time, weekday, monthday and a custom cron expression of a schedule (or of a target's own
+   send schedule). A custom expression is five fields of cron's own characters - no newline, no shell. */
+function shive_timing_errors(array $s): array {
+  $e = [];
+  $f = (string)($s['frequency'] ?? '');
+  if (!in_array($f, ['hourly', 'daily', 'weekly', 'monthly', 'custom'], true)) return ['frequency must be hourly, daily, weekly, monthly or custom'];
+  if ($f === 'custom') {
+    if (!preg_match('#^[0-9A-Za-z*/,-]+( +[0-9A-Za-z*/,-]+){4}$#', trim((string)($s['cron'] ?? '')))) $e[] = 'custom cron needs 5 fields';
+    return $e;
+  }
+  if (!preg_match('/^([01]?[0-9]|2[0-3]):[0-5][0-9]$/', (string)($s['time'] ?? ''))) $e[] = 'time must be HH:MM';
+  if ($f === 'weekly' && !in_array((string)($s['weekday'] ?? ''), ['0', '1', '2', '3', '4', '5', '6'], true)) $e[] = 'weekday must be 0-6';
+  if ($f === 'monthly' && ((int)($s['monthday'] ?? 0) < 1 || (int)($s['monthday'] ?? 0) > 28)) $e[] = 'day of the month must be 1-28';
+  return $e;
+}
 function shive_interval_seconds(array $s): ?int {
   return ['hourly' => 3600, 'daily' => 86400, 'weekly' => 604800, 'monthly' => 2678400][$s['frequency']] ?? null;
 }
@@ -400,6 +447,11 @@ function shive_cron_write(): void {
       if ($s[$k]['enabled'] && $s[$k]['own_schedule'])
         $lines[] = sprintf('%s %s/shive-run %s --send-only %s >/dev/null 2>&1', $s[$k]['cron_expr'], SHIVE_SCRIPTS, $s['id'], $loc);
   }
+  // RDX: daily reminder for cartridges that have not been inserted for a while (read directly,
+  // like shive_protected_datasets, so config.php does not depend on rdx.php)
+  $rdx = @parse_ini_file(SHIVE_PLG . '/rdx/rdx.cfg', false, INI_SCANNER_RAW) ?: [];
+  if (trim((string)($rdx['ENABLED'] ?? ''), "'\" ") === 'yes' && (int)trim((string)($rdx['REMIND_DAYS'] ?? '30'), "'\" ") > 0)
+    $lines[] = sprintf('17 9 * * * %s/shive-rdx-run remind >/dev/null 2>&1', SHIVE_SCRIPTS);
   shive_cron_install(implode("\n", $lines) . "\n");
 }
 
@@ -425,7 +477,7 @@ function shive_status_rebuild(): array {
   foreach (shive_schedules() as $s) {
     $run = shive_running($s['id']); $last = shive_last_status($s['id']);
     $h = 'ok'; $msgs = [];
-    if ($run) { $h = 'ok'; $msgs[] = 'running (' . $run['phase'] . ')'; }
+    if ($run) { $h = 'ok'; }   // what it is doing: the running field and the progress bar
     elseif (!$last) { $h = $s['enabled'] ? 'warning' : 'ok'; $msgs[] = 'never ran'; }
     else {
       if (($last['status'] ?? '') === 'failed' || ($last['status'] ?? '') === 'crashed') $h = 'error';
@@ -441,7 +493,7 @@ function shive_status_rebuild(): array {
       }
       $iv = shive_interval_seconds($s);
       if ($s['enabled'] && $iv && strtotime($last['finished'] ?? '1970-01-01') < $now - 2 * $iv) { if ($rank[$h] < $rank['warning']) $h = 'warning'; $msgs[] = 'overdue'; }
-      foreach ($last['sends'] ?? [] as $loc => $snd) if (($snd['status'] ?? '') !== 'ok') $msgs[] = "$loc send " . ($snd['status'] ?? '?');
+      foreach ($last['sends'] ?? [] as $loc => $snd) if (($snd['status'] ?? '') !== 'ok') $msgs[] = sprintf($loc === 'local' ? 'local send %s' : 'remote send %s', $snd['status'] ?? '?');
     }
     if ($rank[$h] > $rank[$health]) $health = $h;
     $items[] = [
@@ -455,6 +507,10 @@ function shive_status_rebuild(): array {
       'remote_target' => $s['remote_target']['enabled'] ? $s['remote_target']['host'] . ':' . $s['remote_target']['dataset'] : null,
     ];
   }
+  // a cartridge whose last run ended in error / brake / no space turns the overall light red as well
+  // (rdx.php is loaded by cli.php and api.php, the two callers)
+  if (function_exists('rdx_tile') && ($rt = rdx_tile()))
+    foreach ($rt['cartridges'] as $c) if ($c['health'] === 'error') $health = 'error';
   $st = ['health' => $health, 'updated' => date('c'), 'schedules' => $items];
   shive_atomic_write(SHIVE_VAR . '/status.json', json_encode($st, JSON_UNESCAPED_SLASHES));
   return $st;

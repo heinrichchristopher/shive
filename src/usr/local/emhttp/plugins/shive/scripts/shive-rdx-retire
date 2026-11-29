@@ -1,0 +1,58 @@
+#!/bin/bash
+# shive-rdx-retire - take a cartridge out of service (the only way a registered cartridge can
+# ever be set up again).
+#   shive-rdx-retire --cartridge <id> --confirm <label> [--wipe | --shred]
+# The record stays (history), the label becomes free, the cartridge leaves every set (its
+# directories become unassigned and go to the remaining cartridges on their next run), and its
+# key file and header backup are deleted - from then on only the passphrase opens it.
+# --wipe also erases it (signatures and partition table: the LUKS header is gone, so the data cannot
+# be read any more); --shred overwrites the whole cartridge afterwards in the background
+# (shive-rdx-shred, hours). Both need the cartridge in the dock. Refused while a share would be left
+# without any cartridge.
+set -uo pipefail
+source "$(dirname "$0")/lib/common.sh"
+source "$(dirname "$0")/lib/rdx.sh"
+load_cfg
+# shellcheck disable=SC2034  # read by log() in common.sh
+SCHED="rdx-retire"
+# shellcheck disable=SC2034
+LOG_FILE="$LOG_DIR/rdx-init.log"
+CART=""; CONFIRM=""; WIPE=0; SHRED=0
+while [ $# -gt 0 ]; do case "$1" in
+  --cartridge) CART="$2"; shift 2;; --confirm) CONFIRM="$2"; shift 2;; --wipe) WIPE=1; shift;; --shred) SHRED=1; shift;;
+  *) die "unknown option $1";; esac; done
+rdx_load
+[[ "$CART" =~ ^[0-9a-f]{6}$ ]] || die "--cartridge <id> required"
+J=$($SHIVE_CLI rdx-cart-get "$CART") || die "unknown cartridge [$CART]"
+[ "$(jq -r .state <<<"$J")" = active ] || die "cartridge [$CART] is already retired"
+LABEL=$(jq -r .label <<<"$J"); UUID=$(jq -r .luks_uuid <<<"$J")
+[ "$CONFIRM" = "$LABEL" ] || die "--confirm must repeat the label ($LABEL)"
+[ $WIPE = 1 ] && [ $SHRED = 1 ] && die "--wipe and --shred exclude each other (--shred overwrites everything anyway)"
+rdx_lock_dock
+$SHIVE_CLI rdx-cart-retire "$CART" --dry-run || exit 1
+if [ $SHRED = 1 ]; then
+  # everything that can be checked, before anything is changed: this is the cartridge in the dock, the dock is the registered one
+  rdx_inserted "$CART"
+  [ ! -e "/dev/mapper/rdx-$CART" ] || die "the cartridge is open (/dev/mapper/rdx-$CART) - a backup may be running"
+  rdx_shred_target "$CART"
+fi
+if [ $WIPE = 1 ]; then
+  rdx_inserted "$CART"
+  [ ! -e "/dev/mapper/rdx-$CART" ] || die "the cartridge is open (/dev/mapper/rdx-$CART) - a backup may be running"
+  dev=$(rdx_dock_dev)
+  for p in "$dev"-part*; do [ -e "$p" ] && { wipefs -af "$p" >/dev/null || die "wipe failed - the cartridge was not retired"; }; done
+  wipefs -a "$dev" >/dev/null && sgdisk -Z "$dev" >/dev/null || die "wipe failed - the cartridge was not retired"
+  partprobe "$dev" 2>/dev/null; udevadm settle 2>/dev/null   # partition links vanish asynchronously
+fi
+$SHIVE_CLI rdx-cart-retire "$CART" || die "could not retire the cartridge"
+rm -f "$RDX_KEYSTORE/keys/$UUID.key" "$RDX_KEYSTORE/headers/$CART.img"
+[ $WIPE = 1 ] && jq -nc --arg id "$CART" '{id:$id, wipe:"quick"}' | $SHIVE_CLI rdx-cart-update
+rdx_audit cart-retire cartridge="$CART" label="$LABEL" wiped="$WIPE" shred="$SHRED"
+log "cartridge $LABEL [$CART] retired (wiped: $WIPE, overwrite: $SHRED)"
+if [ $SHRED = 1 ]; then
+  # this script holds the dock lock on fd 6; the overwrite job takes it over and keeps it until it is done
+  export RDX_DOCK_LOCKED=1
+  out=$("$(dirname "$(readlink -f "$0")")/shive-rdx-shred" start --cartridge "$CART" --confirm "$CONFIRM" 2>&1) \
+    || die "the cartridge was retired, but the overwrite did not start: $(sed -n 's/.*FATAL: //p' <<<"$out" | tail -1)"
+fi
+jq -nc --arg id "$CART" --arg l "$LABEL" --argjson w "$WIPE" --argjson s "$SHRED" '{cartridge:$id, label:$l, wiped:($w==1), overwriting:($s==1)}'

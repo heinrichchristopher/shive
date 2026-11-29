@@ -1,0 +1,22 @@
+Menu="Shive:6"
+Title="RDX"
+Tabs="true"
+Markdown="false"
+---
+<?php require_once '/usr/local/emhttp/plugins/shive/include/head.php'; ?>
+<div class="shive" id="shive-rdx">
+  <div id="rdx-bar" class="shive-statusbar"><?=shive_t('loading…')?></div>
+  <div id="rdx-setup"></div>
+  <div id="rdx-attention"></div>
+  <div class="shive-section"><div class="shive-section-head"><h3><i class="fa fa-hdd-o"></i> <?=shive_t('Cartridges')?></h3><a class="shive-btn" onclick="ShiveRDX.wiz.open()"><i class="fa fa-plus"></i> <?=shive_t('Set up a cartridge')?></a></div>
+    <div id="rdx-wizard" class="shive-panel" style="display:none"></div>
+    <div id="rdx-carts" class="shive-tiles wide"></div></div>
+  <div id="rdx-retired"></div>
+  <div class="shive-section"><div class="shive-section-head"><h3><i class="fa fa-folder-open"></i> <?=shive_t('Shares')?></h3><a class="shive-btn" onclick="ShiveRDX.shares.addForm()"><i class="fa fa-plus"></i> <?=shive_t('Add share')?></a></div>
+    <div id="rdx-share-form" class="shive-panel" style="display:none"></div>
+    <div id="rdx-assign" class="shive-panel" style="display:none"></div>
+    <table class="shive-table shive-compact"><thead><tr><th><?=shive_t('Share')?></th><th><?=shive_t('Source')?></th><th><?=shive_t('Cartridges')?></th><th><?=shive_t('Brake (deleted / changed)')?></th><th><?=shive_t('Last backup')?></th><th></th></tr></thead><tbody id="rdx-shares"></tbody></table></div>
+  <details id="rdx-settings" class="shive-section"></details>
+</div>
+<script src="<?=shive_asset('js/shive-rdx.js')?>"></script>
+<script>$(function(){ ShiveRDX.rdx.init(); });</script>

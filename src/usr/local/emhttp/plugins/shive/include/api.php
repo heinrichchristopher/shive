@@ -7,16 +7,46 @@ require_once __DIR__ . '/config.php';
 require_once __DIR__ . '/zfs.php';
 require_once __DIR__ . '/docker.php';
 require_once __DIR__ . '/retention.php';
+require_once __DIR__ . '/rdx.php';
+require_once __DIR__ . '/progress.php';
 
 header('Content-Type: application/json; charset=utf-8');
 $ident = @parse_ini_file('/boot/config/ident.cfg') ?: [];
 date_default_timezone_set($ident['timeZone'] ?? 'UTC');
 
-function reply($v, int $code = 200): never { http_response_code($code); echo json_encode($v, JSON_UNESCAPED_SLASHES); exit; }
+function reply($v, int $code = 200): never { http_response_code($code); echo json_encode(shive_tr_reply($v), JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE); exit; }
 function fail(string $msg, int $code = 400): never { reply(['ok' => false, 'error' => $msg], $code); }
 function script(string $name, array $args, ?int &$rc = null): string {
   return shive_run(SHIVE_SCRIPTS . '/' . $name . ' ' . implode(' ', array_map('escapeshellarg', $args)), $rc);
 }
+/* RDX scripts: no shell, arguments as an array, an optional secret on stdin (never argv or env).
+   They print one JSON object on success and log lines on stderr; on failure the last FATAL line
+   (or the last line) is the message. */
+function rdx_script(string $name, array $args, ?string $stdin = null): array {
+  $p = proc_open(array_merge([SHIVE_SCRIPTS . '/' . $name], $args), [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+  if (!is_resource($p)) return ['rc' => 127, 'json' => null, 'error' => "cannot start $name"];
+  if ($stdin !== null) fwrite($pipes[0], $stdin);
+  fclose($pipes[0]);
+  $out = stream_get_contents($pipes[1]); $err = stream_get_contents($pipes[2]);
+  fclose($pipes[1]); fclose($pipes[2]);
+  $rc = proc_close($p);
+  $json = null;
+  foreach (array_reverse(explode("\n", trim((string)$out))) as $l) if (str_starts_with($l, '{') || str_starts_with($l, '[')) { $json = json_decode($l, true); break; }
+  $msg = '';
+  if ($rc !== 0) {
+    $lines = array_values(array_filter(array_map('trim', explode("\n", (string)$err))));
+    foreach (array_reverse($lines) as $l) if (preg_match('/FATAL: (.*)$/', $l, $m)) { $msg = $m[1]; break; }
+    if ($msg === '' && $lines) $msg = preg_replace('/^\S+ \S+ \[\d+\] /', '', end($lines));
+  }
+  return ['rc' => $rc, 'json' => $json, 'error' => $msg];
+}
+function rdx_reply(array $r): never {
+  if ($r['rc'] === 0) reply(['ok' => true] + (is_array($r['json']) ? $r['json'] : []));
+  reply(['ok' => false, 'error' => $r['error'] ?: 'failed', 'rc' => $r['rc']], $r['rc'] === 2 ? 409 : 400);
+}
+// log files of the RDX scripts in LOG_DIR itself => label in the log list
+const RDX_SYS_LOGS = ['rdx-init.log' => 'RDX setup and retire', 'rdx-keys.log' => 'RDX keyring', 'rdx-shred.log' => 'RDX overwrite'];
+function rdx_errs(array $err): never { $err ? reply(['ok' => false, 'error' => implode('; ', $err), 'errors' => $err], 400) : reply(['ok' => true]); }
 
 $post = $_SERVER['REQUEST_METHOD'] === 'POST';
 $in = $post ? $_POST : $_GET;
@@ -33,7 +63,8 @@ $json = fn(string $k) => json_decode($in[$k] ?? 'null', true);
 
 switch ($op) {
   /* ---- status / config ---- */
-  case 'status':   reply(shive_status_rebuild());
+  case 'status':   reply(shive_status_rebuild() + ['rdx' => rdx_tile(), 'progress' => shive_progress()]);
+  case 'progress': reply(['ok' => true, 'jobs' => shive_progress()]);   // polled every few seconds while a job runs
   case 'config':   reply(['ok' => true, 'config' => shive_cfg()]);
   case 'config_save':
     if (!$post) fail('POST');
@@ -104,6 +135,8 @@ switch ($op) {
     // local_target/remote_target.dataset is a ROOT: every source lands at <root>/<basename>,
     // so it's the root itself (not some computed parent) that must already exist for the
     // first receive to succeed - zfs receive creates exactly one new leaf, never a chain.
+    // POST like test_remote: it may open an ssh connection to the host typed into the editor.
+    if (!$post) fail('POST');
     $ds = trim($in['dataset'] ?? ''); $target = $in['target'] ?? 'local';
     if ($ds === '') fail('dataset required');
     zfs_exec($target, 'zfs list -H -o name ' . escapeshellarg($ds), $rc);
@@ -115,6 +148,7 @@ switch ($op) {
     $o = zfs_exec($target, 'zfs create -p ' . escapeshellarg($ds), $rc);
     reply(['ok' => $rc === 0, 'output' => $o, 'root' => $ds], $rc === 0 ? 200 : 500);
   case 'test_remote':
+    if (!$post) fail('POST');   // contacts another host (and may add its key to known_hosts)
     $spec = $in['spec'] ?? '';
     try { [$pre, $ds] = zfs_ssh($spec); } catch (Throwable $e) { fail($e->getMessage()); }
     // $ds is the configured backup ROOT (sources land at <root>/<basename>), so probe it
@@ -187,6 +221,141 @@ switch ($op) {
     if (!empty($in['dry_run'])) $args[] = '--dry-run';
     $o = script('shive-restore', $args, $rc); reply(['ok' => $rc === 0, 'output' => $o]);
 
+  /* ---- RDX (cartridges, shares, key store, profiles) ---- */
+  case 'rdx':         reply(rdx_overview());
+  case 'rdx_dock_list': rdx_reply(rdx_script('shive-rdx-init', ['dock-list']));
+  case 'rdx_inspect': rdx_reply(rdx_script('shive-rdx-init', ['inspect']));
+  case 'rdx_share_candidates': reply(['ok' => true] + rdx_share_candidates());
+  case 'rdx_share_dirs': reply(rdx_share_dirs((string)($in['share'] ?? '')));
+  case 'rdx_header':
+    // A header backup holds keyslots, which are useless without a key - still, downloads are POST
+    // + CSRF like any other action. The only binary response of the RDX part.
+    if (!$post) fail('POST');
+    $cid = (string)($in['cartridge'] ?? ''); $ks = rdx_cfg()['KEYSTORE'];
+    $f = rdx_valid_id($cid) && $ks !== '' ? "$ks/headers/$cid.img" : '';
+    if ($f === '' || !is_file($f)) fail('no header backup', 404);
+    $lbl = rdx_load_cartridges()['cartridges'][$cid]['label'] ?? $cid;
+    header('Content-Type: application/octet-stream');
+    header('Content-Disposition: attachment; filename="shive-rdx-header-' . $lbl . '-' . $cid . '.img"');
+    header('Content-Length: ' . filesize($f));
+    readfile($f); exit;
+  case 'rdx_keyring_ping':
+    // the Keyring tab touches this every 30 s; while it is fresh, an inserted cartridge is not backed up
+    if (!$post) fail('POST');
+    @mkdir(RDX_VAR, 0700, true); touch(RDX_VAR . '/keyring.open'); reply(['ok' => true]);
+  case 'rdx_keyring_close':
+    // the Keyring tab was left (or closed): an inserted cartridge may be backed up again at once
+    if (!$post) fail('POST');
+    @unlink(RDX_VAR . '/keyring.open'); reply(['ok' => true]);
+  case 'rdx_enable':
+    if (!$post) fail('POST');
+    $v = ($in['value'] ?? '') === 'yes' ? 'yes' : 'no';
+    if ($err = rdx_cfg_save(['ENABLED' => $v])) rdx_errs($err);
+    if (rdx_udev_write()) shive_run('udevadm control --reload-rules');
+    shive_cron_write(); rdx_audit('rdx-enable', ['value' => $v]);
+    reply(['ok' => true, 'enabled' => $v === 'yes']);
+  case 'rdx_cfg_save':
+    if (!$post) fail('POST');
+    $c = array_diff_key((array)$json('config'), array_flip(['ENABLED', 'DOCK_SERIAL', 'DOCK_BYID', 'KEYSTORE', 'KEYSTORE_DATASET']));   // those have their own actions
+    if ($err = rdx_cfg_save(array_map('strval', $c))) rdx_errs($err);
+    shive_cron_write();
+    reply(['ok' => true, 'cfg' => rdx_cfg()]);
+  case 'rdx_dock_register':
+    if (!$post) fail('POST');
+    rdx_reply(rdx_script('shive-rdx-init', ['dock-register', '--byid', (string)($in['byid'] ?? '')]));
+  case 'rdx_store_create': case 'rdx_store_move':
+    if (!$post) fail('POST');
+    $a = [$op === 'rdx_store_create' ? 'store-create' : 'store-move'];
+    if (($in['pool'] ?? '') !== '') array_push($a, '--pool', (string)$in['pool']); else array_push($a, '--dir', (string)($in['dir'] ?? ''));
+    if (!empty($in['flash_ok'])) $a[] = '--flash-ok';
+    set_time_limit(600);
+    rdx_reply(rdx_script('shive-rdx-keys', $a));
+  case 'rdx_orphans_delete':
+    if (!$post) fail('POST');
+    rdx_reply(rdx_script('shive-rdx-keys', ['orphans-delete']));
+  case 'rdx_profile_new': case 'rdx_rotate_start':
+    if (!$post) fail('POST');
+    $own = ($in['passphrase'] ?? '') !== '';
+    $a = $op === 'rdx_profile_new'
+      ? ['profile-new', '--name', (string)($in['name'] ?? ''), '--description', (string)($in['description'] ?? ''), '--location', (string)($in['location'] ?? '')]
+      : ['rotate-start', '--profile', (string)($in['profile'] ?? '')];
+    if (!empty($in['default'])) $a[] = '--default';
+    if ($own) $a[] = '--own';
+    rdx_reply(rdx_script('shive-rdx-keys', $a, $own ? (string)$in['passphrase'] . "\n" : null));
+  case 'rdx_profile_confirm':
+    if (!$post) fail('POST');
+    set_time_limit(300);
+    rdx_reply(rdx_script('shive-rdx-keys', ['profile-confirm', '--token', (string)($in['token'] ?? '')], (string)($in['words'] ?? '') . "\n"));
+  case 'rdx_pending_cancel':
+    if (!$post) fail('POST');
+    rdx_reply(rdx_script('shive-rdx-keys', ['pending-cancel', '--token', (string)($in['token'] ?? '')]));
+  case 'rdx_profile_edit':
+    if (!$post) fail('POST');
+    $a = ['profile-edit', '--profile', (string)($in['profile'] ?? '')];
+    foreach (['name', 'description', 'location'] as $k) if (isset($in[$k])) array_push($a, "--$k", (string)$in[$k]);
+    if (!empty($in['default'])) $a[] = '--default';
+    rdx_reply(rdx_script('shive-rdx-keys', $a));
+  case 'rdx_profile_delete': case 'rdx_rotate_cancel':
+    if (!$post) fail('POST');
+    rdx_reply(rdx_script('shive-rdx-keys', [$op === 'rdx_profile_delete' ? 'profile-delete' : 'rotate-cancel', '--profile', (string)($in['profile'] ?? '')]));
+  case 'rdx_profile_verify': case 'rdx_rotate_window':
+    if (!$post) fail('POST');
+    set_time_limit(120);
+    rdx_reply(rdx_script('shive-rdx-keys', [$op === 'rdx_profile_verify' ? 'profile-verify' : 'rotate-window', '--profile', (string)($in['profile'] ?? '')], (string)($in['passphrase'] ?? '') . "\n"));
+  case 'rdx_cart_action':
+    // keyring actions on the inserted cartridge: verify, reprofile, keyfile, header, rotate
+    if (!$post) fail('POST');
+    $act = (string)($in['action'] ?? '');
+    if (!in_array($act, ['verify', 'reprofile', 'keyfile', 'header', 'rotate'], true)) fail('unknown action');
+    $a = ["cart-$act", '--cartridge', (string)($in['cartridge'] ?? '')];
+    if ($act === 'reprofile') array_push($a, '--profile', (string)($in['profile'] ?? ''));
+    set_time_limit(300);
+    rdx_reply(rdx_script('shive-rdx-keys', $a, in_array($act, ['verify', 'reprofile', 'keyfile'], true) ? (string)($in['passphrase'] ?? '') . "\n" : null));
+  case 'rdx_cart_init':
+    if (!$post) fail('POST');
+    $a = ['cartridge', '--label', (string)($in['label'] ?? ''), '--confirm', (string)($in['confirm'] ?? ''), '--profile', (string)($in['profile'] ?? '')];
+    foreach ((array)$json('shares') as $k) array_push($a, '--share', (string)$k);
+    foreach ((array)$json('new_shares') as $k => $sh) {
+      $sh = (array)$sh;
+      array_push($a, '--new-share', (string)$k);
+      if (($sh['type'] ?? '') === 'path') array_push($a, '--path', (string)($sh['path'] ?? '')); else array_push($a, '--dataset', (string)($sh['dataset'] ?? ''));
+    }
+    set_time_limit(900);
+    rdx_reply(rdx_script('shive-rdx-init', $a, (string)($in['passphrase'] ?? '') . "\n"));
+  case 'rdx_cart_retire':
+    if (!$post) fail('POST');
+    $a = ['--cartridge', (string)($in['cartridge'] ?? ''), '--confirm', (string)($in['confirm'] ?? '')];
+    // wipe: '' keep the data | 'quick' erase the container header (seconds) | 'shred' overwrite everything in the background (hours)
+    $wipe = (string)($in['wipe'] ?? '');
+    if ($wipe === 'shred') $a[] = '--shred'; elseif ($wipe !== '' && $wipe !== '0') $a[] = '--wipe';
+    set_time_limit(120);
+    rdx_reply(rdx_script('shive-rdx-retire', $a));
+  case 'rdx_shred_start': case 'rdx_shred_cancel':
+    if (!$post) fail('POST');
+    if ($op === 'rdx_shred_cancel') rdx_reply(rdx_script('shive-rdx-shred', ['cancel']));
+    rdx_reply(rdx_script('shive-rdx-shred', ['start', '--cartridge', (string)($in['cartridge'] ?? ''), '--confirm', (string)($in['confirm'] ?? '')]));
+  case 'rdx_run':
+    // "Start backup now" - the same run the trigger starts, in the background
+    if (!$post) fail('POST');
+    shive_run('nohup ' . SHIVE_SCRIPTS . '/shive-rdx-run --wait >/dev/null 2>&1 &');
+    reply(['ok' => true]);
+  case 'rdx_release':
+    // "Release once and back up": the brake lets this share pass on the next run, which starts now
+    if (!$post) fail('POST');
+    $r = rdx_script('shive-rdx-run', ['release', '--cartridge', (string)($in['cartridge'] ?? ''), '--share', (string)($in['share'] ?? '')]);
+    if ($r['rc'] !== 0) rdx_reply($r);
+    shive_run('nohup ' . SHIVE_SCRIPTS . '/shive-rdx-run --wait >/dev/null 2>&1 &');
+    reply(['ok' => true]);
+  case 'rdx_eject':
+    if (!$post) fail('POST');
+    rdx_reply(rdx_script('shive-rdx-run', ['eject']));
+  case 'rdx_share_add':    if (!$post) fail('POST'); rdx_errs(rdx_share_add((array)$json('share')));
+  case 'rdx_share_edit':   if (!$post) fail('POST'); rdx_errs(rdx_share_edit((string)($in['share'] ?? ''), (array)$json('changes')));
+  case 'rdx_share_remove': if (!$post) fail('POST'); rdx_errs(rdx_share_remove((string)($in['share'] ?? '')));
+  case 'rdx_assign':       if (!$post) fail('POST'); rdx_errs(rdx_share_assign((string)($in['share'] ?? ''), (string)($in['dir'] ?? ''), (string)($in['cartridge'] ?? '')));
+  case 'rdx_split':        if (!$post) fail('POST'); rdx_errs(rdx_share_split((string)($in['share'] ?? ''), (string)($in['dir'] ?? ''), !empty($in['on'])));
+  case 'rdx_orphan':       if (!$post) fail('POST'); rdx_errs(rdx_orphan_confirm((string)($in['cartridge'] ?? ''), (string)($in['share'] ?? ''), !empty($in['on'])));
+
   /* ---- logs ---- */
   case 'logs':
     $dir = rtrim(shive_cfg()['LOG_DIR'], '/'); $list = [];
@@ -196,13 +365,23 @@ switch ($op) {
       $list[] = ['schedule' => $key, 'label' => $names[$key] ?? "$key (deleted)", 'file' => basename($f), 'size' => filesize($f), 'mtime' => filemtime($f)];
     }
     if (is_file("$dir/restore.log")) $list[] = ['schedule' => 'restore', 'file' => 'restore.log', 'size' => filesize("$dir/restore.log"), 'mtime' => filemtime("$dir/restore.log")];
+    $lbl = []; foreach (rdx_load_cartridges()['cartridges'] as $cid => $x) $lbl[(string)$cid] = $x['label'];
+    foreach (glob("$dir/rdx/*.log") ?: [] as $f) {
+      $cid = explode('-', basename($f))[0];
+      $list[] = ['schedule' => 'rdx', 'label' => 'RDX ' . ($lbl[$cid] ?? (basename($f, '.log'))), 'file' => basename($f), 'size' => filesize($f), 'mtime' => filemtime($f)];
+    }
+    // the RDX scripts that are not backup runs: setup and retire, keyring actions, overwriting
+    foreach (RDX_SYS_LOGS as $f => $l) if (is_file("$dir/$f"))
+      $list[] = ['schedule' => 'rdx-sys', 'label' => shive_t($l), 'file' => $f, 'size' => filesize("$dir/$f"), 'mtime' => filemtime("$dir/$f")];
     usort($list, fn($a, $b) => $b['mtime'] <=> $a['mtime']);
     reply(['ok' => true, 'logs' => array_slice($list, 0, 200)]);
   case 'log':
     $dir = rtrim(shive_cfg()['LOG_DIR'], '/');
     $f = basename($in['file'] ?? ''); $s = basename($in['schedule'] ?? '');
-    if ($s !== 'restore' && (!shive_valid_id($s) || !str_ends_with($f, '.log'))) fail('not found', 404);
-    $path = $s === 'restore' ? "$dir/restore.log" : "$dir/$s/$f";
+    if (!in_array($s, ['restore', 'rdx', 'rdx-sys'], true) && (!shive_valid_id($s) || !str_ends_with($f, '.log'))) fail('not found', 404);
+    if ($s === 'rdx' && !preg_match('/^[A-Za-z0-9_.-]+\.log$/', $f)) fail('not found', 404);
+    if ($s === 'rdx-sys' && !isset(RDX_SYS_LOGS[$f])) fail('not found', 404);
+    $path = $s === 'restore' ? "$dir/restore.log" : ($s === 'rdx-sys' ? "$dir/$f" : "$dir/$s/$f");
     if (!is_file($path)) fail('not found', 404);
     reply(['ok' => true, 'content' => shive_run('tail -n 2000 ' . escapeshellarg($path))]);
   case 'history':

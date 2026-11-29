@@ -1,11 +1,305 @@
 #!/usr/bin/env python3
-import sys, json, os
-s = json.load(open('/tmp/fakezfs.json')) if os.path.exists('/tmp/fakezfs.json') else {'ds':{}}
-pools = sorted({n.split('/')[0] for n in s['ds']})
+# zpool fake, sharing /tmp/fakezfs.json with test/zfs.
+# Two kinds of pools:
+#  - implicit pools: the first component of any dataset (pin, minikeg, ...). `list` reports them
+#    as ONLINE/1T/500G exactly as before, nothing else is modelled.
+#  - device pools (s['pools'][name]): created with `zpool create` on a device (a /dev/mapper
+#    mapping from the cryptsetup fake, or a plain file). They can be exported and imported:
+#    on export the datasets, snapshots and the files under their mountpoints move into a store
+#    next to the device (/tmp/fakemedia/<media>/<part>.pool/ for a cartridge); import moves them
+#    back, mounted below the altroot (-R). Supports create/export/import/list/get/status/scrub.
+import sys, json, os, shutil, time, signal
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+ST = '/tmp/fakezfs.json'
+CRYPT = '/tmp/fakecrypt.json'
+def load():
+    return json.load(open(ST)) if os.path.exists(ST) else {'ds': {}, 'clock': 1700000000}
+def save(s):
+    json.dump(s, open(ST + '.tmp', 'w'), indent=1); os.replace(ST + '.tmp', ST)
+def die(m, rc=1): print(m, file=sys.stderr); sys.exit(rc)
+def jload(p, d):
+    try: return json.load(open(p))
+    except (OSError, ValueError): return d
+
+def children(s, name):
+    return sorted(n for n in s['ds'] if n == name or n.startswith(name + '/'))
+
+def store_for(dev):
+    """Directory that holds an exported pool for this device, or None if the device is gone."""
+    rp = os.path.realpath(dev)
+    if not os.path.exists(rp): return None
+    head = open(rp, 'rb').read(200).split(b'\n', 1)[0].decode('latin-1')
+    if head.startswith('FAKEMAP '):
+        name = head.split()[2]; c = jload(CRYPT, {}).get(name)
+        if not c: return None
+        # keyed by the LUKS container: a new luksFormat makes the old pool unreadable, as on real disks
+        if c.get('media'): return '/tmp/fakemedia/%s/%s.%s.pool' % (c['media'], c['part'], c.get('uuid', 'x'))
+        return '%s.%s.pool' % (c['real'], c.get('uuid', 'x'))
+    return rp + '.pool'
+
+def dev_capacity(dev):
+    rp = os.path.realpath(dev)
+    head = open(rp, 'rb').read(200).split(b'\n', 1)[0].decode('latin-1') if os.path.exists(rp) else ''
+    if head.startswith('FAKEMAP '):
+        c = jload(CRYPT, {}).get(head.split()[2]) or {}
+        if c.get('media'):
+            m = jload('/tmp/fakemedia/%s/meta.json' % c['media'], {})
+            return (m.get('gpt') or {}).get('parts', {}).get(c['part'], {}).get('size', m.get('capacity', 0)) - 16 * 1048576
+        return os.path.getsize(c['real']) - 16 * 1048576
+    return os.path.getsize(rp) if os.path.exists(rp) else 0
+
+def media_of(dev):
+    rp = os.path.realpath(dev)
+    if not os.path.exists(rp): return None
+    head = open(rp, 'rb').read(200).split(b'\n', 1)[0].decode('latin-1')
+    if head.startswith('FAKEMAP '):
+        return (jload(CRYPT, {}).get(head.split()[2]) or {}).get('media')
+    return None
+
+def eff_mp(raw, altroot):
+    if not altroot: return raw
+    return altroot.rstrip('/') if raw == '/' else altroot.rstrip('/') + raw
+
+def raw_mp(eff, altroot):
+    if not altroot or not eff.startswith(altroot.rstrip('/')): return eff
+    r = eff[len(altroot.rstrip('/')):]
+    return r or '/'
+
+def du(path):
+    tot = 0
+    for root, dirs, files in os.walk(path):
+        if '.zfs' in dirs: dirs.remove('.zfs')
+        for f in files:
+            try: tot += os.lstat(os.path.join(root, f)).st_size
+            except OSError: pass
+    return tot
+
+def pool_alloc(s, p):
+    pm = s['pools'][p]; tot = 0
+    for n in children(s, p):
+        d = s['ds'][n]
+        if d['props'].get('canmount') != 'off' and os.path.isdir(d['props']['mountpoint']):
+            own = du(d['props']['mountpoint'])
+            for c in children(s, n):    # do not count a child dataset twice
+                if c != n and os.path.isdir(s['ds'][c]['props']['mountpoint']) and s['ds'][c]['props']['mountpoint'].startswith(d['props']['mountpoint'] + '/'):
+                    own -= du(s['ds'][c]['props']['mountpoint'])
+            tot += max(own, 0)
+    m = media_of(pm['device'])
+    if m: tot += jload('/tmp/fakemedia/%s/meta.json' % m, {}).get('pool_extra_used', 0)
+    return tot
+
+def human(n):
+    for u in ('B', 'K', 'M', 'G', 'T'):
+        if n < 1024 or u == 'T': return ('%.1f%s' % (n, u)) if u != 'B' else '%d%s' % (n, u)
+        n /= 1024.0
+
+def pool_props(s, p, parsable):
+    pm = s['pools'][p]
+    size = pm.get('size') or dev_capacity(pm['device'])
+    alloc = pool_alloc(s, p)
+    free = max(size - alloc, 0)
+    v = {'name': p, 'health': pm.get('health', 'ONLINE'), 'size': size, 'allocated': alloc, 'alloc': alloc,
+         'free': free, 'capacity': (alloc * 100 // size) if size else 0, 'cap': (alloc * 100 // size) if size else 0,
+         'altroot': pm.get('altroot') or '-', 'readonly': 'on' if pm.get('readonly') else 'off',
+         'guid': pm.get('guid', 0)}
+    v.update(pm.get('props', {}))
+    if not parsable:
+        for k in ('size', 'allocated', 'alloc', 'free'): v[k] = human(v[k])
+        v['capacity'] = v['cap'] = '%d%%' % v['capacity']
+    return v
+
+def parse(args, with_val):
+    f = {}; o = {}; O = {}; rest = []; i = 0
+    while i < len(args):
+        x = args[i]
+        if x in with_val: f[x] = args[i + 1]; i += 2; continue
+        if x == '-o': k, v = args[i + 1].split('=', 1) if '=' in args[i + 1] else (args[i + 1], None); o[k] = v; i += 2; continue
+        if x == '-O': k, v = args[i + 1].split('=', 1); O[k] = v; i += 2; continue
+        if x.startswith('-') and len(x) > 1:
+            for ch in x[1:]: f['-' + ch] = True
+            i += 1; continue
+        rest.append(x); i += 1
+    return f, o, O, rest
+
+def new_ds(props):
+    return {'props': props, 'snaps': {}, 'snapprops': {}, 'bms': {}, 'guids': {}, 'bmguids': {}, 'token': '-', 'holds': {}}
+
+def candidates(dirs):
+    out = []
+    for d in dirs:
+        if not os.path.isdir(d): continue
+        for n in sorted(os.listdir(d)):
+            p = os.path.join(d, n)
+            if n == 'control' or os.path.isdir(p): continue
+            st = store_for(p)
+            if st and os.path.exists(os.path.join(st, 'pool.json')):
+                out.append((p, st, json.load(open(os.path.join(st, 'pool.json')))))
+    return out
+
 a = sys.argv[1:]
-if a and a[0]=='list':
-    cols = a[a.index('-o')+1].split(',') if '-o' in a else ['name']
-    target = [x for x in a[1:] if not x.startswith('-') and x not in cols and ','.join(cols)!=x]
-    for p in (target or pools):
-        if p not in pools: print(f"cannot open '{p}': no such pool", file=sys.stderr); sys.exit(1)
-        print('\t'.join({'name':p,'health':'ONLINE','size':'1T','free':'500G'}[c] for c in cols))
+if not a: die('usage: zpool command args ...', 2)
+cmd = a[0]; s = load(); s.setdefault('pools', {})
+# failure injection: /tmp/fakezpool.fail lists subcommands that fail (one per line)
+if os.path.exists('/tmp/fakezpool.fail') and cmd in open('/tmp/fakezpool.fail').read().split():
+    die('fake zpool: injected failure in %s' % cmd)
+implicit = sorted({n.split('/')[0] for n in s['ds']} - set(s['pools']))
+
+if cmd == 'list':
+    f, o, O, rest = parse(a[1:], ['-o'])
+    cols = (f.get('-o') or 'name,size,alloc,free,cap,health,altroot').split(',')
+    if '-o' not in f and not s['pools']: cols = ['name']   # old behaviour for the existing suite
+    parsable = '-p' in f
+    targets = rest or (implicit + sorted(s['pools']))
+    for p in targets:
+        if p in s['pools']:
+            v = pool_props(s, p, parsable)
+            print('\t'.join(str(v.get(c, '-')) for c in cols))
+        elif p in implicit:
+            print('\t'.join({'name': p, 'health': 'ONLINE', 'size': '1T', 'free': '500G'}.get(c, '-') for c in cols))
+        else:
+            die("cannot open '%s': no such pool" % p)
+elif cmd == 'create':
+    f, o, O, rest = parse(a[1:], ['-R', '-m', '-t'])
+    name, devs = rest[0], rest[1:]
+    if not devs: die('missing vdev specification', 2)
+    if name in s['pools'] or name in implicit: die("cannot create '%s': pool already exists" % name)
+    comp = o.get('compatibility')
+    if comp and comp not in ('off', 'legacy'):
+        for c in comp.split(','):
+            if not any(os.path.exists(os.path.join(d, c)) for d in ('/etc/zfs/compatibility.d', '/usr/share/zfs/compatibility.d')):
+                die('Error: could not read/parse feature file(s): %s ' % c)
+    dev = devs[0]
+    if not os.path.exists(dev): die("cannot open '%s': no such device in /dev" % dev)
+    for p, pm in s['pools'].items():
+        if os.path.realpath(pm['device']) == os.path.realpath(dev): die('%s is part of active pool %s' % (dev, p))
+    st = store_for(dev)
+    if st and os.path.exists(os.path.join(st, 'pool.json')):
+        if '-f' not in f: die("invalid vdev specification\nuse '-f' to override the following errors:\n%s is part of exported pool '%s'" % (dev, json.load(open(os.path.join(st, 'pool.json')))['name']))
+        shutil.rmtree(st)
+    alt = f.get('-R', '')
+    props = {'mountpoint': O.get('mountpoint', f.get('-m', '/' + name)), 'encryption': 'off', 'readonly': 'off',
+             'canmount': O.get('canmount', 'on')}
+    props.update({k: v for k, v in O.items() if k not in props})
+    props['mountpoint'] = eff_mp(props['mountpoint'], alt)
+    s['ds'][name] = new_ds(props)
+    if props['canmount'] != 'off': os.makedirs(props['mountpoint'], exist_ok=True)
+    s['pools'][name] = {'device': dev, 'altroot': alt, 'readonly': False, 'guid': int.from_bytes(os.urandom(7), 'big'),
+                        'props': {k: v for k, v in o.items() if k not in ('altroot',)}, 'last_scrub': None, 'scrub_errors': 0}
+    if 'cachefile' not in s['pools'][name]['props']: s['pools'][name]['props']['cachefile'] = '-'
+    save(s)
+elif cmd == 'export':
+    f, o, O, rest = parse(a[1:], [])
+    p = rest[0]
+    if p not in s['pools']: die("cannot open '%s': no such pool" % p)
+    pm = s['pools'][p]; st = store_for(pm['device'])
+    if st is None: die("cannot export '%s': pool I/O is currently suspended" % p)
+    # test hook: /tmp/fakezpool.busy holds a number - that many exports fail with "busy" (a forced one
+    # only when it is 50 or more: stuck for good)
+    if os.path.exists('/tmp/fakezpool.busy'):
+        n = int(open('/tmp/fakezpool.busy').read().strip() or 0)
+        if n > 0 and ('-f' not in f or n >= 50):
+            if n < 50: open('/tmp/fakezpool.busy', 'w').write(str(n - 1))
+            die("cannot export '%s': pool is busy" % p)
+    alt = pm.get('altroot', '')
+    for n in children(s, p):
+        mpth = s['ds'][n]['props']['mountpoint']
+        if os.path.isdir(mpth) and os.environ.get('PWD', '').startswith(mpth.rstrip('/') + '/'):
+            pass
+    shutil.rmtree(st, ignore_errors=True); os.makedirs(os.path.join(st, 'data'))
+    dsets = {}
+    names = children(s, p)
+    for n in sorted(names, key=lambda x: -x.count('/')):      # deepest first
+        d = s['ds'][n]; mpth = d['props']['mountpoint']
+        if os.path.isdir(mpth) and d['props'].get('canmount') != 'off':
+            shutil.move(mpth, os.path.join(st, 'data', n.replace('/', '%2F')))
+        d2 = json.loads(json.dumps(d)); d2['props']['mountpoint'] = raw_mp(mpth, alt); d2['props'].pop('readonly', None)
+        dsets[n] = d2
+    for n in sorted(names, key=lambda x: -x.count('/')):      # remove now-empty mountpoint dirs
+        mpth = s['ds'][n]['props']['mountpoint']
+        try:
+            if os.path.isdir(mpth) and not os.listdir(mpth): os.rmdir(mpth)
+        except OSError: pass
+        s['ds'].pop(n)
+    meta = {'name': p, 'guid': pm['guid'], 'props': pm['props'], 'datasets': dsets,
+            'last_scrub': pm.get('last_scrub'), 'scrub_errors': pm.get('scrub_errors', 0)}
+    json.dump(meta, open(os.path.join(st, 'pool.json'), 'w'), indent=1)
+    s['pools'].pop(p); save(s)
+    if os.path.exists('/tmp/fakezpool.after-export'):        # test hook: runs right after an export
+        os.system('bash /tmp/fakezpool.after-export')
+elif cmd == 'clear':
+    if a[1] not in s['pools']: die("cannot open '%s': no such pool" % a[1])
+elif cmd == 'import':
+    f, o, O, rest = parse(a[1:], ['-d', '-R', '-c'])
+    dirs = [f['-d']] if '-d' in f else ['/dev/mapper']
+    cands = candidates(dirs)
+    if not rest:
+        if not cands: die('no pools available to import')
+        for dev, st, meta in cands:
+            print('   pool: %s\n     id: %d\n  state: ONLINE\n action: The pool can be imported using its name or numeric identifier.\n config:\n\n\t%s  ONLINE\n\t  %s  ONLINE\n'
+                  % (meta['name'], meta['guid'], meta['name'], os.path.basename(dev)))
+        sys.exit(0)
+    want = rest[0]; newname = rest[1] if len(rest) > 1 else None
+    hit = [c for c in cands if c[2]['name'] == want or str(c[2]['guid']) == want]
+    if not hit: die("cannot import '%s': no such pool available" % want)
+    dev, st, meta = hit[0]; p = newname or meta['name']
+    if p in s['pools'] or p in implicit: die("cannot import '%s': a pool with that name already exists" % p)
+    alt = f.get('-R', '')
+    ro = o.get('readonly') == 'on'
+    for n, d in sorted(meta['datasets'].items(), key=lambda x: x[0].count('/')):
+        nn = p + n[len(meta['name']):]
+        if d['props']['mountpoint'] == '/' and not alt and d['props'].get('canmount') != 'off':
+            die("cannot mount '/': directory is not empty")
+        d['props']['mountpoint'] = eff_mp(d['props']['mountpoint'], alt)
+        d['props']['readonly'] = 'on' if ro else 'off'
+        s['ds'][nn] = d
+        src = os.path.join(st, 'data', n.replace('/', '%2F'))
+        if d['props'].get('canmount') != 'off':
+            os.makedirs(os.path.dirname(d['props']['mountpoint']), exist_ok=True)
+            if os.path.isdir(src):
+                if os.path.isdir(d['props']['mountpoint']) and not os.listdir(d['props']['mountpoint']): os.rmdir(d['props']['mountpoint'])
+                shutil.move(src, d['props']['mountpoint'])
+            else:
+                os.makedirs(d['props']['mountpoint'], exist_ok=True)
+    s['pools'][p] = {'device': dev, 'altroot': alt, 'readonly': ro, 'guid': meta['guid'], 'props': meta['props'],
+                     'last_scrub': meta.get('last_scrub'), 'scrub_errors': meta.get('scrub_errors', 0)}
+    shutil.rmtree(st, ignore_errors=True)
+    save(s)
+elif cmd == 'scrub':
+    f, o, O, rest = parse(a[1:], [])
+    p = rest[0]
+    if p not in s['pools']: die("cannot open '%s': no such pool" % p)
+    m = media_of(s['pools'][p]['device'])
+    errs = jload('/tmp/fakemedia/%s/meta.json' % m, {}).get('scrub_errors', 0) if m else 0
+    s['pools'][p]['last_scrub'] = time.time(); s['pools'][p]['scrub_errors'] = errs
+    if errs: s['pools'][p]['health'] = 'DEGRADED'
+    save(s)
+elif cmd == 'status':
+    f, o, O, rest = parse(a[1:], [])
+    targets = rest or sorted(s['pools'])
+    full = '-P' in f
+    for p in targets:
+        if p not in s['pools']:
+            if p in implicit:
+                # implicit pools have no device unless a test sets s['vdevs'][pool] = [paths]
+                vd = ''.join('\t  %s  ONLINE  0 0 0\n' % (v if full else os.path.basename(v)) for v in (s.get('vdevs') or {}).get(p, []))
+                print('  pool: %s\n state: ONLINE\nconfig:\n\n\tNAME  STATE  READ WRITE CKSUM\n\t%s  ONLINE  0 0 0\n%s\nerrors: No known data errors' % (p, p, vd)); continue
+            die("cannot open '%s': no such pool" % p)
+        pm = s['pools'][p]
+        scan = 'none requested' if not pm.get('last_scrub') else \
+            'scrub repaired 0B in 00:00:01 with %d errors on %s' % (pm.get('scrub_errors', 0), time.strftime('%a %b %d %H:%M:%S %Y', time.localtime(pm['last_scrub'])))
+        errs = 'No known data errors' if not pm.get('scrub_errors') else '%d data errors, use \'-v\' for a list' % pm['scrub_errors']
+        print('  pool: %s\n state: %s\n  scan: %s\nconfig:\n\n\tNAME  STATE  READ WRITE CKSUM\n\t%s  %s  0 0 0\n\t  %s  ONLINE  0 0 0\n\nerrors: %s'
+              % (p, pm.get('health', 'ONLINE'), scan, p, pm.get('health', 'ONLINE'), pm['device'] if full else os.path.basename(pm['device']), errs))
+elif cmd == 'get':
+    f, o, O, rest = parse(a[1:], ['-o'])
+    props, p = rest[0].split(','), rest[1]
+    if p not in s['pools']: die("cannot open '%s': no such pool" % p)
+    v = pool_props(s, p, '-p' in f)
+    cols = f.get('-o', 'name,property,value,source').split(',')
+    for k in props:
+        row = {'name': p, 'property': k, 'value': v.get(k, '-'), 'source': 'local' if k in s['pools'][p]['props'] else '-'}
+        print('\t'.join(str(row[c]) for c in cols))
+elif cmd == 'sync':
+    sys.exit(0)
+else:
+    die('fake zpool: unsupported: %s' % a)

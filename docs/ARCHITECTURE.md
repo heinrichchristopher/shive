@@ -1,6 +1,18 @@
 # Shive – Architecture
 
-## Job state machine (`shive-run`)
+How Shive works and the rules that keep it correct, per subsystem, as it is now. The last section
+is a compact log of the bugs found so far; the long write-ups of the individual rounds are in the
+git history of this file (before 2026-11-29).
+
+All shipped code lives under `src/usr/local/emhttp/plugins/shive/`. Bash orchestrates, PHP holds
+the decision logic and the GUI backend; scripts reach PHP only through `include/cli.php`, the GUI
+only through `include/api.php` (GET = read, POST = state-changing, CSRF-checked).
+
+---
+
+## 1. Core
+
+### Job runner (`shive-run`)
 
 ```
 INIT → PRECHECK → QUIESCE → SNAPSHOT → RESUME → SEND_LOCAL → SEND_REMOTE → PRUNE → DONE
@@ -8,792 +20,491 @@ INIT → PRECHECK → QUIESCE → SNAPSHOT → RESUME → SEND_LOCAL → SEND_RE
                     └───────────┴──────────┴──────────┴────────────┴──► FINALIZE (trap EXIT)
 ```
 
-* State file `/var/local/shive/state/<schedule>.json` is rewritten after every phase.
-* `guard_quiesce` sets `quiesced=true, resumed=false` **before** the first `docker stop`.
-* FINALIZE always calls `guard_resume`; resume failures are their own alert class
-  (`Shive: container resume FAILED`).
-* Kill -9 / OOM / reboot: `shive-recover` finds state files with a dead PID and
-  `quiesced && !resumed`, restarts the containers, writes a `crashed` last-status.
-  It runs at `docker_started` (daemon must be up; at `started` only when Docker is disabled), plugin install, before every job and on every Shive page view.
-* PRUNE runs after RESUME and only if SNAPSHOT succeeded – pruning can never keep a container down.
-* Locks: `flock` per schedule (skip if running) and per target dataset (serialize receives).
+- The state file `/var/local/shive/state/<id>.json` is rewritten after every phase. FINALIZE
+  reads everything it needs for the notification first, then writes the last status and retires
+  the state file as `*.done.json`.
+- Containers always come back: `guard_quiesce` records `quiesced=true, resumed=false` **before**
+  the first `docker stop`; FINALIZE always calls `guard_resume`. `shive-recover` restarts the
+  containers of a state file whose pid is dead and that has `quiesced && !resumed`, and writes a
+  `crashed` status. It runs at `docker_started` (at `started` only when Docker is disabled), on
+  plugin install, before every job and on every Shive page view, under its own `flock`.
+- `docker stop` runs in the background and the runner `wait`s for it: bash defers a trapped signal
+  until a *foreground* command returns, but `wait` returns at once. Every background command closes
+  the schedule's lock fd (`9>&-`), or an orphan keeps the lock and the next run is skipped silently.
+  `guard_resume` retries a failed start from FINALIZE (`RESUME_RETRY_DELAY`); a later success clears
+  the error and leaves a warning.
+- PRUNE runs after RESUME and only after a successful snapshot, so pruning can never keep a container
+  down. Locks: `flock` per schedule (a second run is skipped) and per target dataset.
+- A missing source dataset is skipped with a warning; the run fails only when no source is left. A
+  missing target root or an unreachable host skips only that send (`warning`).
+- Snapshot name `shive-<id>-DDMMYYYY-HHMM`, chosen after the dataset list is built and checked for a
+  same-minute collision on every dataset of it (then `-SS` is appended once).
+- **Dry runs** log every changing command as `DRY-RUN:`, never set `quiesced`, show the start plan
+  anyway, and remove their state file on exit (a killed dry run must not look like a crashed run).
+- Backup runs and dataset restores exclude each other (`active_runs()`).
+- **Own send schedules**: with `own_schedule` on a target, the snapshot job gets `--no-send-<loc>`
+  (also honoured on a manual run) and a second cron line runs `--send-only <loc>`: no snapshot, no
+  containers, the newest existing snapshot is sent (`-I` carries the ones in between). Own flock and
+  status file (`<id>.send-<loc>.last.json`); the tile merges both.
 
-## Independent send schedules
+### Schedules: identity, files, validation, cron
 
-Each target location can run on its own cron line instead of straight after the snapshot
-(`own_schedule` per location). The snapshot job then gets `--no-send-<loc>`, and a second line runs
-`shive-run <name> --send-only <loc>`: no snapshot, no container quiesce, it picks the newest existing
-`shive-<hex>-*` snapshot and sends it — `-I` carries every intermediate snapshot since the target's
-last one, so a weekly remote sync of daily snapshots transfers all seven. Send-only runs use their own
-flock (`send-<loc>-<name>`) and their own status file (`<name>.send-<loc>.last.json`), so they can run
-while a snapshot job is active; the dashboard tile merges both.
+- **Identity is a random 6-hex id** (`shive_new_id()`), checked against the append-only `used_ids`,
+  so it is never reused, not even after a delete. It keys the schedule file
+  (`schedules/<id>.json`), cron lines, state, locks and log dirs. Only ids of existing schedule files
+  are accepted from a request. Renaming is an ordinary save.
+- **The name is free UTF-8** up to 64 characters (control characters and invalid UTF-8 refused). It
+  never reaches a path or a shell, is escaped at display time and never goes through `t()`.
+- `created` (immutable) lets catch-up measure a never-run schedule from its creation, not from
+  "infinitely overdue". Catch-up runs at `docker_started` when `CATCHUP_ON_START` is on.
+- List fields are taken verbatim on save (`array_replace_recursive` merged lists by index). Derived
+  fields (`tag_prefix`, `cron_expr`, `exclude_effective`, `exclude_auto`, …) are removed only in
+  `shive_strip_derived()`. Scripts read the tag prefix from the schedule JSON (`.tag_prefix`).
+- **Server-side validation** of everything that reaches a shell or ZFS: source and target datasets
+  (shape, no `..`), host, user, port, frequency/time/weekday/day/custom cron
+  (`shive_timing_errors()`, also for a target's own schedule), exclude properties (property names
+  only), exclusions (see below). Two schedules may not write into the same `<root>/<basename>`.
+  Settings (`shive.cfg`, sourced by bash) are validated per key and written single-quoted.
+- **Cron**: the whole file is regenerated on every save, written to flash only when it changed.
+  Unraid's `update_cron` only scans the config directories of installed `.plg` names (from
+  `/var/log/plugins`), so `shive_cron_install()` verifies the entry reached `/etc/cron.d/root` and
+  otherwise falls back to `plugins/dynamix/shive.cron` (removed again when not needed); the
+  Schedules tab warns then. cron's PATH lacks `/usr/sbin` and `/sbin`, so `common.sh` appends them.
 
-## Guard hooks
+### Containers (`include/docker.php`)
 
-The runner knows three hooks: `guard_prepare / guard_quiesce / guard_resume`.
-`guard-none.sh` (default) is three no-ops, `guard-docker.sh` is the container logic.
-The core never mentions Docker; new guards (libvirt, user command) are additional files.
+- Discovery: `docker inspect` bind sources (separator `|SHIVE|`, rc checked) → `/mnt/user/<x>`
+  rewritten to `/mnt/<pool>/<x>` → `findmnt -no SOURCE,FSTYPE -T` → dataset when FSTYPE is zfs; a
+  bind of a subdirectory reports `dataset[/subpath]`, everything from `[` is cut. Cached 5 min in
+  `discovery.json`. `mappings.json` holds per-container overrides: `datasets`, `ignore`, `order`,
+  `wait`.
+- `docker_linked()` is the only matching rule: a container is linked when one of its datasets
+  equals a source or (recursive) lies below it, minus excluded datasets. The run, the API and the
+  editor preview (unsaved datasets and exclusions) all use it. A dataset restore quiesces the users
+  of that dataset even if it is excluded from the schedule.
+- **Start order**: ascending `order`, unordered first, name-stable; stop is the exact reverse
+  (derived, not configured). `wait` pauses after a container, never after the last one. Values are
+  clamped in `docker_mappings_save()`. The GUI's drag & drop list stores position *i* as
+  `order = (i+1)*10` (step 1 above 99 containers; clamped to 999); the storage format is unchanged.
+  Drag & drop uses pointer events (works on touch), with buttons and Alt+arrows for keyboards.
+- **Icons** (`op=icon`, the one non-JSON op) come only from Unraid's local icon cache, never from the
+  network: the name must be a Docker name (no `/`, no leading `.`), the file a real PNG under 1 MiB.
 
-## Container → dataset discovery (`include/docker.php`)
+### Replication (`shive-send`)
 
-`docker inspect` bind-mount sources → `/mnt/user/<x>` rewritten to `/mnt/<pool>/<x>` for each
-imported pool → `findmnt -no SOURCE,FSTYPE -T <path>` → dataset name when FSTYPE=zfs.
-Cached 5 min in `/var/local/shive/discovery.json`; `mappings.json` overrides
-(`{"name":{"datasets":[…]}}` or `{"name":{"ignore":true}}`).
-A container is linked when any of its datasets equals a schedule target or (recursive) lies below it.
+- One code path for `local:pool/ds` and `ssh://user@host:port/ds`; `t_exec` runs a command on the
+  target.
+- **Targets are roots**: the destination is always `<root>/<basename of source>`. The only rule
+  implemented twice is `target_for()` (shell) ↔ `shive_target_for()` (PHP), pinned by a test. A
+  missing root is created only on request in the editor (`target_parent_create`, POST), never
+  silently by a run.
+- **Base selection**: resume token → newest shared snapshot (`-I`) → source bookmark
+  `#shive-<id>-bm-<targetid>` (`-i`, verified by GUID in `bm_check`) → full send when the target is
+  absent → refuse otherwise. Never `receive -F` onto live data. A bookmark exists on every dataset of
+  the tree and is refreshed after each successful send (not on a no-op).
+- `bm_check` compares GUIDs: the bookmark's origin gone from the target, or a foreign snapshot newer
+  than it, each get their own explanation and recovery step (reset replication / destroy that
+  snapshot) - `zfs receive` is not attempted, and the reason reaches the recorded error
+  (`send_failure_reason()`). "Already on the target - nothing to send" is decided by GUID, not by
+  name (names only carry the minute). A resume token that cannot complete names `zfs receive -A`;
+  hints name the remote host.
+- Receive with `-u -s -o readonly=on` and `-x` for `mountpoint canmount sharenfs sharesmb`
+  (configurable), so a backup never mounts over live data. `-R` for recursive schedules, raw `-w`
+  for encrypted sources. With exclusions each dataset is sent on its own, parents first.
+- `sync_flags` writes the source's `shive:important` to every shared snapshot on the target on every
+  run, the no-op path included (source is authoritative).
+- Snapshots named `shive-<RDX cartridge id>-…` that an `-I` stream carried along are destroyed on the
+  target right after the receive (`cli.php rdx-ids`).
+- Trees are read with `mapfile`: Unraid creates a dataset per share, and share names may contain
+  spaces.
 
-## Replication (`shive-send`)
+### Exclusions
 
-One code path for local and ssh targets: `t_exec` runs a command on the target, the receive
-side of the pipe is either local `zfs receive` or `ssh host zfs receive`.
-Base selection order: resume token → newest shared `shive-<hex>-*` snapshot (`-I`, intermediates
-included) → source bookmark `#shive-<hex>-bm-<targetid>` (`-i`, bookmarks cannot do `-I`) →
-full send if the target is absent → refuse if the target exists but shares nothing.
-Receive flags: `-u -s -x mountpoint -x canmount -x sharenfs -x sharesmb` (configurable);
-`-R` when the schedule is recursive, `-w` (raw) when the source is encrypted.
-After success the bookmark is refreshed. No holds are used – the newest snapshot is protected by
-the retention rule itself, and the bookmark survives source pruning.
+- Two levels: `exclude_datasets` on the schedule (no snapshot at all) and per target (snapshot taken,
+  not sent there). Target lists are additive; `exclude_effective` is derived per target at load time,
+  never persisted.
+- `zfs snapshot -r` cannot exclude, so with exclusions every wanted dataset goes into **one**
+  `zfs snapshot` call (still atomic). Without exclusions the `-R` path is used unchanged.
+- Validation refuses exclusions that are not below a source, that are a source, that do not exist,
+  or that are set on a non-recursive schedule (skipped when ZFS does not answer, so a stopped array
+  cannot block a save). A dry run decides by the configured list (`EXCLUDE_SNAP`), not by the
+  snapshot that a dry run never made.
+- The RDX key store is excluded automatically from every recursive schedule above it
+  (`exclude_auto`, never persisted); a schedule on the key store is refused.
+- GUI: the per-target lists only offer datasets that still get a snapshot; the exclusion boxes are
+  styled as a red minus, not a checkmark.
 
-## Retention (`include/retention.php`)
+### Retention (`include/retention.php`, `shive-prune`)
 
-Tags are `shive-<hex>-DDMMYYYY-HHMM` (hex = random, never-reused 6-hex-digit schedule id).
-Age from the ZFS `creation` epoch, buckets computed in the server timezone with
-`DateTimeImmutable` (DST/rename safe). GFS: newest-first walk; the first snapshot seen in an
-hour / day / ISO-week / month bucket claims it while the tier has quota. Tiers count buckets that
-contain snapshots, not elapsed time - so `hourly` (default 0) only makes sense on hourly or more
-frequent schedules; on a daily schedule "24 hourly" would keep 24 daily snapshots. The newest
-snapshot is always kept. `shive-prerestore-*` snapshots have their own small retention (`PRERESTORE_KEEP`).
+- Only snapshots with the schedule's own prefix are considered; the newest is always kept; age comes
+  from `creation`. GFS walks newest first, the first snapshot of an hour / day / ISO week / month
+  claims the bucket while the tier has quota - tiers count buckets that contain snapshots, so
+  `hourly` (default 0) only makes sense on hourly schedules. Buckets are computed in the server
+  time zone (DST safe).
+- `shive:important=1` (a ZFS user property on the snapshot) is set aside before the policy: never
+  deleted, uses no slot. A held snapshot (an RDX run reads it) is skipped with a log line.
+- A recursive prune sweeps orphaned child snapshots whose parent twin is gone (important ones
+  excluded); a dry run lists the sweep. A target dataset that does not exist yet is "nothing to prune".
+- `shive-prerestore-*` snapshots keep `PRERESTORE_KEEP`.
 
-## Restore (`shive-restore`)
+### Important flag and manual deletion (`shive-snapshot`)
 
-* Browse: mounted datasets straight via `<mountpoint>/.zfs/snapshot/<name>/` (no clone);
-  unmounted ones (backup targets) via a read-only clone `<pool>/shive-restore/<id>` with TTL.
-* File/folder: `rsync -aHAX --numeric-ids`; default "restore as copy"
-  (`<dest>.shive-restore-<ts>`), overwrite needs explicit confirmation.
-* Dataset: default rsync copy-back per dataset in the tree (child mountpoints excluded),
-  advanced `zfs rollback -r`. Always a `shive-prerestore-*` snapshot first, linked containers
-  quiesced/resumed with the same state-file safety.
-* DR: `zfs send` from a backup target into a **new** dataset; never `receive -F` onto live data.
+- `flag`/`unflag` write the property to every copy (`cli.php locations`: source and both targets,
+  child paths mapped), in whichever direction was clicked; unreachable locations are reported and
+  reconciled by the next send.
+- `destroy` needs `--yes` (the API also `confirm`), supports `--dry-run`/`--recursive`, refuses while
+  a clone exists (an open browse view), and refuses the newest snapshot on a target (the base of the
+  next send).
+- A rollback restore destroys newer snapshots, important ones included; it needs RESTORE typed and
+  says so.
 
-## Decisions (confirmed)
+### Restore (`shive-restore`)
 
-D1 findmnt · D2 resume right after snapshot · D3 received snapshots are the target history
-(no extra snapshot), `-I` keeps it gap-free · D4 bookmark only, no holds · D11 cron/state/locks/
-logs keyed by the schedule's random hex id, not its (renamable) name ·
-D5 `.zfs/snapshot` direct + clone for unmounted · D6 rsync default, rollback advanced ·
-D7 bash orchestration + PHP decision logic · D8 `-R` with property exclusion ·
-D9 logs in RAM + compact last-status on flash · D10 Unraid 7.2+ only.
+- Browse: mounted datasets via `.zfs/snapshot/<name>/` (no clone); unmounted ones (targets) via a
+  read-only clone `<pool>/shive-restore/<id>` with TTL (`RESTORE_CLONE_TTL`), removed on close,
+  on unmount and by `shive-recover`. Child datasets appear as empty folders; the API flags them and
+  the GUI links to their own snapshots. Browse paths must stay below the staging path, no `..`.
+- File/folder: `rsync -aHAX --numeric-ids`, as a copy `<dest>.shive-restore-<ts>` by default,
+  overwrite after confirmation; a dry run creates nothing.
+- Dataset: rsync copy-back per dataset (`--exclude /.zfs/`, child mountpoints excluded) after a
+  `shive-prerestore-*` snapshot, or `zfs rollback -r` (no pre-restore snapshot: the rollback would
+  destroy it, and the notification says there is no undo point). Linked containers are quiesced with
+  the same state-file safety; the state file is retired as `*.done.json` on every way out.
+- DR: `zfs send` from a target into a **new** dataset, received with `-x readonly` so the result is
+  writable; an existing dataset is refused.
 
-## Unraid plugin-manager icon (verified on 7.3.2, ShowPlugins.php l.74-93)
+### Housekeeping and flash wear
 
-`<PLUGIN icon="…">` must be a bare `*.png` file name; the manager resolves it as
-`plugins/<name>/images/<icon>` then `plugins/<name>/<icon>`. URLs and paths are silently
-replaced by the default plugin-manager icon. Non-`.png` values are Font Awesome names.
+Durable config on flash (`/boot/config/plugins/shive/`), written only when the content changes.
+Logs and run state live in RAM: `shive-recover` keeps the newest 200 logs per schedule and the newest
+50 retired state files, and only ever touches `<LOG_DIR>/<6-hex id>/` (the log API likewise), so a
+LOG_DIR pointed at `/var/log` reaches nothing else.
 
-## Fixed bugs (log for future-me)
+### Progress (`include/progress.php`)
 
-* **shive-prune, empty snapshot set → spurious "prune failed" warning.** The
-  classification pipeline runs under `set -o pipefail`; `grep` exits 1 on zero
-  matches (a normal case: fresh dataset, nothing of this schedule's yet). That
-  tripped `pipefail` and the whole `$(...) || die` fired even though the PHP
-  stage after it would have returned a perfectly valid empty plan. Fixed by
-  wrapping that grep stage as `(grep "^${PREFIX}" || true)`. Any future pipe
-  stage that legitimately expects zero matches needs the same treatment.
+Read-only, from what running jobs leave in tmpfs:
+- Sends: `shive-run` exports `SHIVE_PROGRESS` (+ `SHIVE_PROGRESS_STEP=n/m`); `shive-send` writes a
+  `#start` line and runs `zfs send -vP`, whose reports go to that file (per-snapshot sizes, `size`,
+  then `HH:MM:SS <bytes> <ds@snap>` once a second). Done = earlier snapshots + current bytes.
+  Non-report lines are passed on to stderr.
+- RDX: `active.json` carries share, step and the dry run's expected bytes; the copy runs with
+  `--info=progress2` (CR separated, bytes with a `B` suffix under `--no-human-readable`); the
+  percentage is measured against the dry run. Scrub from `zpool status`; overwrite from `shred -v`
+  (two passes turned into one percentage).
+- Rate and time left = done / elapsed of the step. The GUI (`Shive.prog`) fills every
+  `[data-prog-for]` container, polling every 3 s while jobs run and every 15 s otherwise.
 
-## Renaming a schedule
+### Notifications
 
-`op=schedule_rename` (old, new) moves the schedule's JSON file, its compact
-`state/<name>*.last.json` status file(s) and its `LOG_DIR/<name>` log directory to the
-new name, then regenerates cron. Refused if the new name collides or a run for the old
-name is currently active. The immutable numeric id (and therefore every existing
-snapshot's tag) is untouched - only the display name and everything keyed by it move.
-Not migrated (low-value, self-cleaning): stale `/var/local/shive/locks/*<old>*.lock`
-files (unused after rename, ignored on next run) and any in-flight `.done.json` debug
-state from a just-finished run.
+One per run, through Unraid's `notify`. The description is one fact per line, HTML-escaped and
+joined with `<br>` (Unraid renders HTML); container names go into the long message (`-m`). Classes:
+success (optional), warning, alert, and `container resume FAILED` as its own event name.
 
-* **Assets missing on every tab except Schedules → dead buttons everywhere else.**
-  css+js were only `<link>`/`<script>`-included on `ShiveSchedules.page`, on the wrong
-  assumption that Unraid tabs share one DOM. Each `ShiveXxx.page` is actually a
-  separate full page load, so `Shive.*` was undefined on Containers/Browser/Log/
-  Settings and every `onclick="Shive...."` threw silently. Fixed by moving assets +
-  CSRF token + the recover safety-net call into `include/head.php`, required once
-  near the top of every tab page's body.
+---
 
-* **Schedule name charset widened; a real injection gap surfaced while doing it.**
-  Was `[a-z0-9-]` only. Widened to letters (any case)/digits/space/`_.()-`, 64 chars,
-  no leading/trailing space, no `..` - still excludes `/ \\` and the FAT32-forbidden
-  `: * ? " < > |` (`/boot` is a FAT32 flash drive; names are matched case-insensitively
-  there, same as any other duplicate-name collision). Also dropped a leftover
-  `strtolower()` from the old regex era that would have silently discarded case.
-  Widening the charset exposed that `shive_cron_write()` interpolated the name into
-  the generated crontab line **unquoted** - harmless under the old regex (no shell
-  metacharacters could occur) but a real command-injection path once the charset
-  opened up. Fixed with `escapeshellarg()` on both cron-line call sites. Every other
-  place the name reaches a shell (the `scripts/shive-*` scripts, `api.php`'s
-  `script()` helper) was already quoting it correctly.
+## 2. RDX module
 
-## Schedule identity: random hex id vs. display name
+Encrypted offline backup of selected shares to RDX cartridges (LUKS2 + ZFS), started by inserting a
+cartridge. User guide: [RDX.md](RDX.md).
 
-Every schedule gets a random 6-hex-digit id on creation (`shive_new_id()`), checked against
-`/boot/config/plugins/shive/used_ids` (an append-only log of every id ever handed out, not just
-currently-active ones) so an id is never reused even after its schedule is deleted - the same
-guarantee the earlier sequential counter gave, without needing a monotonic counter. `used_ids`
-only grows; at realistic homelab scale (tens to low hundreds of schedules over the plugin's
-lifetime) it stays a few KB.
+### Model (`include/rdx.php`)
 
-This id is now the *only* thing cron, state files (`state/<id>[.send-local|.send-remote].json`),
-locks and log directories (`LOG_DIR/<id>/`) are keyed by - the display name never reaches any of
-them. Consequences:
-- Renaming a schedule (`shive_schedule_rename()`) now only moves its own `schedules/<name>.json`
-  file; state/log history needs no migration because it was never keyed by name.
-- The name validation (`shive_valid_name()`) no longer needs to be shell-metacharacter-safe for
-  cron's sake - it only has to stay filesystem-safe (no `/ \\`, no FAT32-forbidden chars, no
-  `..`) since it's still a file path component for the schedule's own JSON file.
-- `cli.php schedule-get`/`linked` accept either the id or the name (`shive_schedule_resolve()`):
-  cron and the manual "Run"/"Dry run"/"Prune preview" GUI actions all pass the id; the rest of the
-  GUI's CRUD (`schedule`, `schedule_save`, `schedule_delete`, `schedule_rename`) still addresses by
-  name, which stays the natural key for user-facing lookups.
-- Log/notification text uses the schedule's *name* (resolved from `$SCHED_JSON` early in
-  `shive-run`, or looked up fresh in `shive-recover` since a crashed run's state only has the id) -
-  a human never sees a bare hex id in a notification subject line.
-- Migration: a schedule loaded with anything other than a valid 6-hex id (including the old
-  sequential-integer scheme) gets a fresh random id assigned on next load, same one-time-rewrite
-  mechanism as the original empty-id migration.
+- Flash holds metadata only: `rdx/rdx.cfg` (single-quoted, validated), `profiles.json`,
+  `cartridges.json`. No passphrase, key file or verifier ever goes to the flash. Runtime state in
+  `/var/local/shive/rdx/`.
+- One write path: `rdx_update(fn)` takes a lock, validates the whole model and writes only changed
+  files; an invalid result or a failed write writes nothing and returns the error. Every map is cast
+  to an object before encoding (`rdx_objectify`: PHP turns `"2024"` into an integer key).
+- Cartridges and profiles get ids from the shared `used_ids`, so a cartridge's own snapshot tag
+  `shive-<id>-…` never collides with a schedule prefix. The label is a unique name among active
+  cartridges, checked first and naming the cartridge that has it.
+- **Share** = backup unit, keyed by its dataset path on the cartridge (`rdx-<id>/<key>`); source is a
+  ZFS dataset or a path below `/mnt`. `rdx_source_check` refuses the key store (dataset, path or a
+  folder containing it), the cartridge's mount point, overlaps and sources that do not exist.
+- **Assignment table, every path exactly once**: a share on several cartridges maps each top-level
+  directory to one cartridge; a directory marked `split` maps its subdirectories instead. Loose files
+  go to the set's first cartridge. New directories go to the cartridge with the most free space,
+  vanished ones are dropped (`rdx-coverage --write`).
+- **Rules**: `rdx_rules()` emits an rsync merge file (first match wins) plus `--delete-excluded`;
+  `\ * ? [` are escaped in wildcard patterns, a bare `+ /dir/` only if the name contains `*?[`. The
+  suite proves "exactly once" with real rsync on hostile names.
+- **Two-phase handover**: a moved directory stays on the old cartridge until the new one had a good
+  run with it; the brake ignores it on both sides; moving it back before arrival cancels.
+- **Brake**: from the dry run (`%i %l %n`): deleted files against the file count on the cartridge,
+  changed data against its bytes (rsync prints the new size and 0 for a deletion, so the old size is
+  read from the cartridge). New files never count; no totals = first run = brake suspended. **Fill
+  forecast** (`rdx_fill`, 85 % warn / 90 % stop) assumes deletions free nothing while the previous
+  snapshot exists.
 
-* **Snapshot tag: dropped the literal "id" — `shive-<hex>-DDMMYYYY-HHMM`, not
-  `shive-id<hex>-...`.** Changed in `shive_tag_prefix()`, `shive-run`, `shive-send`
-  (prefix and bookmark name). Surfaced a second, independent bug while touching this:
-  `zfs.php`'s snapshot-to-schedule-name parser used `/^shive-id(\d+)-/` - digits only -
-  which silently failed to resolve any hex id containing a letter (i.e. most of them).
-  Fixed to `/^shive-([0-9a-f]{6})-/`.
+### Key store, profiles, rotation (`shive-rdx-keys`, `lib/rdx.sh`)
 
-## Audit 2026-09-08 (full code review + simulator run) - fixed
+- **Secrets only through stdin**: a passphrase is read into the unexported `RDX_PASS` and handed to
+  cryptsetup with the builtin `printf`, without a newline (byte-identical to typing). Never in argv,
+  never in the environment (also not to `jq`); the fake cryptsetup refuses with rc 99 if it sees one.
+- **Key store**: `<pool>/shive-keystore` (or `/mnt/<pool>/shive-keystore`), dirs 0700, files 0600,
+  `audit.log` without secrets. Its share `.cfg` is written before Unraid can create one with defaults:
+  the 20 keys Unraid writes, SMB and NFS off, `shareUseCache="only"` on its pool (`"no"` on an array
+  disk) so the mover never touches it. Flash needs `--flash-ok`. `store-move` copies, compares
+  SHA-256, switches, deletes; the old dataset is destroyed only if it has no snapshots.
+- **Traffic light** (`rdx_keystore_status`): red = no backup (flash, unreachable, exported via share
+  cfg / live `smb-shares.conf` / `/etc/exports`, user-share path, array stopped), yellow = unknown
+  encryption, flash accepted, foreign snapshots, one vdev without LUKS. Encrypted = ZFS native
+  encryption, or every vdev (`zpool status -P`, or the `findmnt` source) has a `crypt` layer.
+- **Diceware**: EFF large list reduced to a-x words (6,500 words, 12.67 bits): 8 words = 101 bits,
+  computed from `RDX_ENTROPY_BITS = 90`. Own passphrases: < 50 bits refused, < 90 warned, characters
+  outside `[a-x0-9 ]` warned.
+- **Confirm before anything exists**: a new passphrase is parked in RAM for 15 min and shown once
+  with two word positions to confirm; only then the verifier (16 MiB LUKS2 file, self-tested) and the
+  profile are created.
+- **Rotation**: confirming bumps the profile's `generation`, keeps the new passphrase in RAM until
+  `ROTATION_HOURS` (an `at` job and every read check the expiry); `cart-rotate` adds it via the key
+  file, kills the old slot, renews the header backup. Other actions: `cart-reprofile`, `cart-verify`,
+  `cart-keyfile` (after losing the store: the passphrase authorises a new key file), `cart-header`.
+  Each works only on the cartridge in the registered dock (matched by LUKS UUID).
+- **Stale keys**: setting a cartridge up over an old container deletes exactly that container's key
+  file and header backups (found by the UUID inside the image). Everything else that belongs to no
+  active cartridge is only listed in the Keyring tab with a delete button - after losing
+  `cartridges.json` these files are the way to take a cartridge back.
+- Mismatched passphrases exit 2 (HTTP 409) with "wrong passphrase"; the dialogs show it inline.
 
-Severity: **crit** = wrong result / data-affecting in normal operation, **high** = feature broken,
-**med** = wrong status/UX, **low** = robustness.
+### Setup and retire (`shive-rdx-init`, `shive-rdx-retire`)
 
-| # | Sev | Where | Bug | Fix |
-|---|---|---|---|---|
-| 15 | crit | shive-run finalize | state file was `mv`'d to `.done.json` and then read for the notification; empty reads made `"" != 0` true -> a bogus **"container resume FAILED" alert on every real run** (invisible in dry-runs, which skip the mv) | read all notification data first, then persist + retire; `mkdir -p state/` |
-| 11 | crit | shive-send | target received without `readonly` -> after a reboot the target mounts, browsing updates atime, next incremental receive fails "destination has been modified" | `zfs receive -o readonly=on` |
-| 13 | crit | shive-send | bookmark fallback used `-R -i #bookmark`, which ZFS does not support for replication streams -> fallback always failed for recursive schedules | bookmarks on every dataset of the tree; fallback sends per dataset; new children get a full send |
-| 20 | high | shive-send | snapshot already present on target (send-only re-run, retry) went down the bookmark path and would fail with "destination already has snapshot" | short-circuit: "target already has @snap - nothing to send" |
-| 19 | high | api.php stage | shive-restore printed pretty JSON, api parsed only the last line (`}`) -> **GUI Browse button never worked** | `jq -c` + parse last `{` line |
-| 18 | high | zfs.php | `(int)$id` leftover: hex ids resolved to wrong key -> browser showed "(deleted)" for live schedules | string keys |
-| 3 | high | shive-restore dr | refused target `local` -> DR receive from a local backup pool impossible from GUI | map `local` to `local:<ds>`; GUI offers DR for local too |
-| 5 | high | cli.php catchup | looked up status by name (files are id-keyed) -> every enabled schedule re-ran at every docker_started | by id |
-| 6 | med | api.php history | same name/id mismatch -> History tab "never ran" forever | by id |
-| 12 | med | shive-send | `add_warning` needs a state file the script never has -> jq error noise on stderr | `log` |
-| 4 | med | config.php | `max('error','warning')` compares strings -> an overdue *failed* schedule was downgraded to warning | rank compare |
-| 16 | med | shive-restore dataset | `rsync --delete` copy-back tries to delete `.zfs` when `snapdir=visible` -> exit 23 -> restore reported FAILED though data was restored | `--exclude /.zfs/` |
-| 17 | med | browser | child datasets appear as *empty dirs* inside the parent's snapshot; restoring one restores nothing | api flags `child_dataset`, GUI links to the child's own snapshots |
-| 9 | med | api.php browse | path check rejected snapshots of a pool-root dataset (`/mnt/kilderkin/.zfs/...`) - exactly the user's schedule | regex |
-| 8 | med | api.php test_remote | `dirname('tank')` = `.` -> test of a top-level dataset always FAILED | test the pool |
-| 14 | med | shive-send | its log lines never reached the run log (`LOG_FILE` not exported) -> failure reasons only in syslog | `export LOG_FILE` |
-| 1 | low | shive-run | send-only "nothing to do" exit happened after state_init but before the trap -> recover later reported a phantom "crashed" run | decide before state exists |
-| 2 | low | shive-recover | no lock; runs from every job start and every page view could race on the same dead state file | `flock` |
-| 10 | low | docker.php | `'\t'` in a PHP single-quoted string reaches Go's template engine literally (docker-version-dependent); docker daemon down fed error text into `docker inspect` as names | `\|SHIVE\|` separator; rc check |
-| 7 | low | api.php logs | listed the raw id as schedule | label with display name |
+- **Only the registered dock**: the device is always `/dev/disk/by-id/<DOCK_BYID>`, never an
+  argument; `dock-register` takes whole `usb-*` disks only, never the boot device. `inspect`
+  classifies the medium: none / blank / foreign / unknown LUKS / registered (active or retired).
+- **Everything checked before the first write**: the typed label, the dock lock, the key store
+  light, the passphrase against the verifier, the content (an active cartridge is never overwritten),
+  size, a free altroot and a dry run of the model change.
+- **Phases with rollback**: WIPE … REGISTER, recorded in `init.json`; any failure destroys the pool,
+  closes the mapping, wipes the partitions and deletes the new key file and header backup. The
+  cartridge is registered last, with its shares, in one model update.
+- Layout: GPT with `RDX-INFO` (exFAT: `RECOVERY.txt` with the live-stick steps and the profile's
+  location, `cartridge.json`, never a secret) and `shive-rdx` (LUKS2, slot 0 = 4 KiB key file,
+  slot 1 = passphrase, both self-tested). Partitions are wiped with `wipefs -af` (an exFAT boot
+  sector looks like a nested partition table), `udevadm settle` after `partprobe`.
+- ZFS compatibility file `openzfs-2.1-linux` is shipped (`include/zfs-compat/`) and copied to
+  `/etc/zfs/compatibility.d` at every boot unless the system has one (Unraid 7.4.1 ships only grub2).
+- **Retire**: the record stays (`retired`), the label is free, the cartridge leaves every set, key
+  file and header backup are deleted; refused while a share would be left without a cartridge.
+  `--wipe` erases the signatures (`wipe=quick`), `--shred` overwrites (below); otherwise the data is
+  kept and the passphrase still opens it. A retired cartridge set up again gets `wipe=quick`.
 
-Verified in the simulator (stateful fake zfs/zpool/docker/findmnt/ssh, real rsync): 3-run
-snapshot+local-replication cycle with GFS pruning on both sides, bookmark refresh, docker
-quiesce/resume ordering, kill -9 mid-QUIESCE + recover, send-only remote through ssh with the
-real quoting chain, per-dataset bookmark fallback incl. new child, no-op re-send, target-pool
-missing -> skipped/warning, disabled schedule, file restore copy/overwrite, dataset restore
-rsync/rollback with pre-restore snapshot retention, DR receive + refusal on existing dataset,
-stage/unstage clone lifecycle, every api.php op incl. CSRF rejection, catch-up, tile render.
+### Backup run (`shive-rdx-run`)
 
-## Schedule files are keyed by id, not by name (2026-09-10)
+- **Checks before anything is opened**: a medium in the dock, a registered active cartridge (unknown:
+  "set it up", stays; retired: notice, stays), array started (else notice + eject), key store not red,
+  no restore mode, no keyring action, Keyring tab not open, tools, key file. Only a run that opened
+  the cartridge is recorded (`rdx-run-record`). A blank disk (no PTTYPE) is not waited for 20 s.
+- **Which snapshot** (`rdx_source_mode`): a dataset covered by an enabled Docker-aware schedule is
+  read from that schedule's newest snapshot (none yet = error, older than twice its interval =
+  warning); any other dataset gets an own plain snapshot `shive-<cartridge id>-…`, held while read,
+  removed afterwards, leftovers swept at the next run. Folders without ZFS are copied live. The GUI
+  shows which applies.
+- **Per share**: dry run → brake → fill forecast → rsync → snapshot on the cartridge → destroy all but
+  the previous one. Live shares are copied in passes until a dry run finds nothing (`settled`) or
+  `LIVE_MAX_PASSES` (1-10, default 5); every pass goes through the brake again. A braked, full or
+  failed share leaves the others alone. "Release once" is a RAM flag the next run consumes for one
+  share.
+- **Outcome**: ok/warning → export, close, unlock, eject, notification (amount, duration in whole
+  minutes, fill level). brake/nospace/error/interrupted → export, close, unlock, the cartridge stays,
+  alert with the reasons; the dashboard light turns red. Exit 0 / 3 (brake, space) / 1 / 75 (busy).
+- rsync: `--filter='P /.zfs'`, `-x`/`Px security.selinux` (else it tries to remove labels and fails
+  with rc 23), `--no-human-readable`. It runs in its own process group (`setsid`), backgrounded +
+  `wait`, with the lock fds closed (`6>&- 8>&-`); `reap_rsync` ends the group and never blocks on a
+  process stuck in the kernel.
+- **Closing reliably**: `run/active.json` is the marker of an open cartridge and is removed only after
+  export and close succeeded; export/close retry under `timeout`. `recover` (every page view, array
+  start), the next run and the array stop rescue a dead run's cartridge (`rescue_dead_run`). A
+  cartridge opened on purpose (restore, by hand) is never closed behind the user's back.
+- **Pulled cartridge**: a watchdog (every 5 s) checks medium, partition and pool health; two bad
+  polls send SIGUSR2, the run stops rsync, tries a forced export and ends `interrupted`. If the run
+  is stuck in the kernel the watchdog alerts after 40 s (put it back or restart). The next insertion
+  closes the stale mapping (`dmsetup remove --force`, reopen, `zpool clear`, export) and backs up.
+  `failmode=continue` stays forbidden.
+- While a cartridge is open its pool (`rdx-<6 hex>` with an altroot) is left out of every dataset list.
 
-`schedules/<id>.json` instead of `schedules/<name>.json`. The display name is therefore never a
-path component, never reaches a shell (cron already referenced ids) and needs no uniqueness -
-so `shive_valid_name()` now allows any printable UTF-8 up to 64 characters, rejecting only
-control characters, invalid UTF-8 and blank/oversized input. Slashes, umlauts, quotes and `&`
-are all fine; every output path escapes at display time (`esc()` in JS, JSON encoding in the API),
-and the table's inline `onclick` handlers pass the hex id rather than the name, so a name
-containing a quote cannot break the markup.
+### Trigger (`shive-rdx-trigger`, udev)
 
-Consequences: renaming is a plain field change (`shive_schedule_rename()` no longer moves files,
-and the GUI's save path dropped its separate rename pre-call); `shive_schedule_load()`,
-`_delete()`, and the api ops `schedule`, `schedule_delete`, `schedule_rename`, `linked`, `run`,
-`prune_preview` all take an id; `shive_schedule_resolve()` still accepts a name for CLI
-convenience. `shive_migrate_schedule_files()` rewrites any pre-existing `<name>.json` (with or
-without an id inside) to `<id>.json` on first load. `shive_valid_name()` falls back to `strlen()`
-when mbstring is absent.
+- `/etc/udev/rules.d/99-shive-rdx.rules` exists only while RDX is enabled and a dock registered
+  (written at every boot, removed on uninstall). It matches the dock's `ID_SERIAL` and fires on
+  `change` with `DISK_MEDIA_CHANGE=1` (insert and removal; Shive's own partitioning does not carry
+  it), on a synthetic `change` with `SYNTH_ARG_SHIVERDX=1`, and on `add`.
+- The trigger merges events for 10 s and queues `shive-rdx-run --wait` with `at now`; the run waits
+  for the dock lock and inspects what is in the drive (a removal ends as a quiet idle run).
+- `event/stopping_svcs` signals a running RDX run by the pid in `active.json` (checked against
+  `/proc`), waits up to 60 s, then runs `recover`, then handles `shive-run`.
+- Reminders: with `REMIND_DAYS` > 0 a daily cron line mentions a cartridge not seen for that long, at
+  most once a week.
 
-## Cron did not fire (2026-09-10) - two independent causes
+### Overwriting a retired cartridge (`shive-rdx-shred`)
 
-**1. update_cron never saw our file.** `update_cron` does not scan `/boot/config/plugins/` blindly;
-it derives the directories to search from the symlinks in `/var/log/plugins` (Limetech's safe-mode
-fix). A plugin installed from a `.plg` whose stem differs from the config directory - e.g. a locally
-built `shive-local.plg` against `/boot/config/plugins/shive/` - makes update_cron look in
-`/boot/config/plugins/shive-local/`, so `shive.cron` was never merged into `/etc/cron.d/root` and no
-scheduled run ever fired. `shive_cron_install()` now writes the canonical copy, calls update_cron,
-**verifies** the entry reached `/etc/cron.d/root`, and only if it did not falls back to
-`/boot/config/plugins/dynamix/shive.cron` (dynamix is always installed). The fallback is removed
-again whenever it is not needed, and by the .plg's remove step. `op=schedules` returns `cron_active`
-so the Schedules tab shows a red warning instead of failing silently.
+- `shred -v -z -n 1` in a background worker that inherits the dock lock until it ends. `shred` is
+  called in exactly one line, with the device `rdx_shred_target` approved (a test counts the lines).
+- Approval: the registered by-id name (whole usb disk), the serial recorded at registration, not the
+  boot device, nothing mounted, no holders, this cartridge's capacity, and either its LUKS UUID or no
+  LUKS container at all - then the typed label decides, and the medium must carry no signature
+  (`blkid -p` on the disk and every partition). Another registered cartridge in the dock is named and
+  nothing is written.
+- A watchdog every second compares the real device, size, serial and kernel `diskseq`; a difference
+  kills `shred`, the record becomes `incomplete`. Nothing resumes by itself (cancel, changed medium,
+  restart, uninstall); on success the cartridge is ejected and the record says `full`.
 
-**2. Minimal cron PATH.** cron runs with roughly `/usr/bin:/bin`, but `zfs`, `zpool` and `flock`
-live in `/usr/sbin` and `/sbin` - so even with a correct cron entry every scheduled run would have
-died in PRECHECK ("source dataset does not exist"), while the same command worked by hand. common.sh
-now exports a full PATH.
+### Hardware facts (Tandberg RDX dock, USB 1a5a:0006, Unraid 7.4.1)
 
-## Important snapshots and manual deletion (2026-09-11)
+- `ID_SERIAL` carries the instance suffix (`…-0:0`); the disk polls for media change (2 s).
+  Insert/removal raise `change` with `DISK_MEDIA_CHANGE=1`, the partitions follow ~0.15 s later; the
+  button raises no event.
+- SMART answers with `-d scsi` only (`rdx_smart` tries scsi, then sat).
+- `eject -i` fails on this SCSI disk; `sg_prevent --prevent=1/--allow` locks the button
+  (`rdx_button`, fallback `eject -i`).
+- Synthetic uevents prefix extra variables with `SYNTH_ARG_` and refuse names with `_`, so
+  `DISK_MEDIA_CHANGE=1` cannot be faked.
+- 128 MB/s write through rsync + ZFS + LUKS, scrub 132 MB/s.
 
-**Important flag.** Stored as the ZFS user property `shive:important=1` **on the snapshot itself**,
-not in a plugin-side list: it survives a rename, is visible to `zfs get`, travels with a `zfs send -R`
-replication stream, and cannot desynchronise from reality. `retention_plan()` sets flagged snapshots
-aside *before* running the policy, so they are neither deleted nor do they consume a GFS tier slot -
-flagging an old snapshot therefore does not silently shorten the retained history. Both `age` and
-`gfs` mode honour it; `shive-prune` asks `zfs list -o name,creation,shive:important` and passes the
-third column through `cli.php retention`.
+---
 
-**Propagation is explicit, not via zfs send.** Relying on the stream to carry the property fails in
-both common cases: a non-recursive send omits properties entirely (no `-p`), and - more importantly -
-a flag set *after* a snapshot was already replicated is never re-sent, which is precisely the normal
-workflow (you mark a snapshot because you realise afterwards that the state mattered). So
-`shive-snapshot flag/unflag` resolves every copy of the snapshot via
-`cli.php locations <ds> <snap>` (source + configured local/remote counterparts, child paths mapped
-through for recursive schedules) and writes the property to all of them, in whichever direction the
-user clicked - flagging a target copy propagates back to the source. Unreachable locations are
-logged and reported in a notification rather than failing the operation.
+## 3. WebGUI
 
-`shive-send` then reconciles on every run (`sync_flags`): for all snapshots the two sides share, the
-source's flag is written to the target, cleared where the source cleared it. Source is authoritative,
-and a snapshot that no longer exists on the source is left alone. That closes the gap for any target
-that was offline at flag time, at the cost of one extra `zfs list` per dataset per run.
+- Every `Shive*.page` requires `include/head.php` (assets, CSRF token, `shive-recover`). Unraid 7.4
+  renders **all tabs of the group in one page view** and only hides the others, so every tab's init
+  runs on each view: "this tab is open" means `:visible` (the Keyring tab's ping that blocks backups
+  is sent only while it is on screen; leaving it removes the marker at once).
+- Assets are versioned by a content hash (`shive_asset()`): the package zeroes every mtime.
+- `js/shive.js` holds the tab logic and `Shive.util` (escape, GET/POST with CSRF, toast, dialogs,
+  buttons, menus, form grids), used by `shive-rdx.js` and the dashboard tile. Restore and delete
+  questions are in-page dialogs with labelled choices, never `confirm()`.
+- **Free text never reaches handler code**: handlers get an index into the last loaded list or a hex
+  id; `esc()` escapes `& < > " '`. File names from a snapshot are attacker-controlled (anyone who can
+  write to a share).
+- State changes are POST + CSRF; so are `test_remote` and `target_parent_status`, which contact the
+  host typed into the editor. Scripts are started with `proc_open` and an argument array, a secret
+  goes to their stdin. A response never carries a secret except a new passphrase, once; key files
+  are shown as a SHA-256 prefix.
+- **Unraid CSS traps** (7.4.1): `span.warn`, `.green/.red`, `.warning`, `.failed` are styled by
+  Unraid, so state modifiers are always `is-ok/is-warn/is-err/…` (a test rejects bare ones);
+  `select` is `width:100%`; `.content` clips absolutely positioned elements (the "…" menu is
+  `position:fixed` and closes on scroll); `--background-color`/`--text-color` exist in all themes.
+- The settings tab is called "Options": Unraid's language packs translate titles they know
+  ("Settings"), which would leave it the only German tab title among English ones.
 
-**Manual deletion.** `scripts/shive-snapshot destroy` requires `--yes`, supports `--dry-run` and
-`--recursive` (same-named snapshot on every child dataset), and refuses up front when the snapshot
-still has clones - which is the common case while a browse view is open - with a message naming the
-clone instead of a raw ZFS error. The api ops `snapshot_flag` / `snapshot_delete` are POST-only and
-CSRF-checked like everything else; deletion additionally requires an explicit `confirm`.
+---
 
-Not guarded: `zfs rollback -r` during a full-dataset restore destroys every snapshot newer than the
-rollback target, important ones included. That path already demands a typed RESTORE confirmation and
-warns about destroying newer snapshots.
+## 4. German translation
 
-## QC pass 2026-09-11 - fixed
+- Shive is German when Unraid's display locale starts with `de_` **and** the language pack is
+  installed; English otherwise. `shive_lang()` is the only place that decides.
+- English is the source language everywhere (code, state, logs). One catalog
+  `include/lang/de_DE.json`; placeholders `%s`/`%d` are filled by Shive's own code, never `sprintf`.
+- Forward: `t()` in JS, `shive_t()` in pages, `N()` for strings stored first and translated where
+  shown. Reverse: messages are matched against the catalog's formats on the way out
+  (`shive_tr_reply()` in the API, `shive_tr` in `notify()`); a format needs at least 7 literal
+  characters; captured values are translated too. Notification descriptions are built from parts,
+  one message per line, so they stay translatable.
+- Tab titles: Unraid translates them from `<pack>/shive.txt`, which Shive writes from the catalog
+  (install, boot, `event/started`, every page view; never over a file the pack ships; drops
+  `shive.dot`). `shive.js` translates the labels in the browser too, for a nav rendered before the
+  file existed.
+- Terms follow the German Unraid pack: Freigabe, Sicherung, Schlüsseldatei, Neu laden, Zeitplan,
+  Kassette, Schlüsselablage, Schlüsselbund, Bremse.
+- Checks (`test/i18n.php`, `test/i18n.sh`): every key has an entry, nothing stale, placeholders and
+  tags match, every format survives the reverse matcher, every message the suite produced translates,
+  and every message format in the scripts and PHP has German (`test/i18n-formats.py`).
 
-| Sev | Where | Bug | Fix |
-|---|---|---|---|
-| high | common.sh `snap_name` | same-minute collision checked on the parent only; a child still carrying the name (non-recursive manual delete) made `zfs snapshot -r` fail | tree-wide check for recursive schedules |
-| high | shive-prune | child snapshots whose parent-level twin is gone were never classified again -> unbounded leak | orphan sweep on recursive prune (important ones excluded) |
-| med | shive-run | a manual "Run" sent to targets that have their own send schedule (only cron passed `--no-send-<loc>`) | `own_schedule` honoured inside the runner |
-| med | shive-send | flag reconciliation skipped on the "target already has @snap" path -> an offline-at-flag-time target that was already up to date never caught up | `sync_flags` runs on the no-op path too (bookmark refresh does not) |
-| med | config.php save | a caller-supplied id was adopted if merely well-formed -> could enter the system bypassing `used_ids` | only ids of existing schedule files are accepted |
-| med | config.php save/load | `array_replace_recursive` merges lists by index: a 1-element `exclude_props` kept the other three defaults | list fields taken verbatim |
-| low | common.sh | PATH was *prepended* with system dirs, shadowing a caller's PATH | appended |
-| low | docs | install instructions still said `shive-local.plg` | fixed; explained why the name matters |
+---
 
-Verified: `test/run.sh`, 76 checks, all green.
+## 5. Build, install, release
 
-## Missing target parent: explicit create, not implicit (2026-09-11)
+- `build.sh` assembles the package with Python's `tarfile`/`lzma` (sorted entries, zeroed
+  mtime/uid/gid, fixed xz parameters), checks its tools first and patches `version`/`pkgMD5` into
+  `shive.plg`. Identical sources gave different MD5s on different machines (likely liblzma), so a
+  package is built exactly once and the MD5 in `shive.plg` is taken from that file - never from a
+  rebuild. A design that built locally and again in CI failed for exactly that reason.
+- Releases are made only by `.github/workflows/release.yml` (started by hand with the version): it
+  checks the version (format, not in the future, newer than the current one, changelog entry, no tag
+  yet), runs `ci.yml` (reusable), builds in the pinned `python:3.12-slim` linux/amd64 image, commits
+  `shive.plg`, tags, creates the release with the package and the changelog entry as notes, and only
+  then pushes `main` (a `.plg` must never point at a package that does not exist yet); finally it
+  compares the downloaded asset's MD5 with `shive.plg` on `main`. A dry run keeps the package as a
+  run artifact and publishes nothing. `shive.plg` on `main` changes its version only through it.
+  The earlier pinned digest was the arm64 manifest of the image (built on an Apple-silicon Mac) and
+  could not run on amd64.
+- The `.plg` installs with `upgradepkg --install-new --reinstall`: `sort -V` ranks `2026.11.26a`
+  below `2026.11.26`, so without `--reinstall` a same-day re-release would leave the old code running.
+- `plugin install` refuses the installed file itself ("not re-installing same plugin"); a local test
+  `.plg` must be named `shive.plg` (`update_cron`, see Cron).
+- `<PLUGIN icon="…">` must be a bare `*.png` name (resolved under `plugins/<name>/images/` or
+  `plugins/<name>/`); anything else falls back to the default icon.
 
-The local target field was a strict `<select>` populated only from existing datasets - a target
-that does not exist yet (the normal case for a fresh backup destination) could not be entered at
-all, forcing users to pre-create it by hand, which is exactly how the earlier "target exists but
-shares nothing" trap was triggered in testing. Changed to free text with a `<datalist>` for
-autocomplete (matches how the remote field already worked).
+## 6. Decisions
 
-Auto-creation is deliberately **not** silent/automatic on every scheduled run - that would hide
-typos (an accidental new empty dataset tree instead of a loud warning) on a pool the plugin does
-not own. Instead: `op=target_parent_status` (GET) checks on blur whether the *parent* of the typed
-path exists (for local or, via the same ssh spec `testRemote()` builds, for remote); if not, an
-inline "create it now" link calls `op=target_parent_create` (POST, `zfs create -p <parent>`
-locally or via `zfs_exec()` over ssh). Only ever creates the parent chain, never the leaf target
-itself - the leaf continues to be created naturally by the first real `zfs receive`, unchanged
-from what was already tested working. Same-turn fix: remote never had the "parent missing" runtime
-guard local already had in `shive-run` PRECHECK (reachability and pool health were checked, not
-the specific path) - a missing remote parent failed the whole job with a raw ZFS error instead of
-a graceful per-location skip+warning. Now symmetric with local.
+D1 container discovery via `findmnt` · D2 resume right after the snapshot · D3 received snapshots
+are the target's history, `-I` keeps it gap-free · D4 bookmarks, no holds, for replication · D5
+`.zfs/snapshot` directly, clones only for unmounted datasets · D6 rsync restore by default, rollback
+advanced · D7 bash orchestration, PHP decisions · D8 `-R` with property exclusion · D9 logs in RAM,
+compact last status on flash · D10 Unraid 7.2+ only · D11 everything keyed by the random schedule
+id, never by the name.
 
-## Container discovery: findmnt bind-of-subdirectory bracket notation (2026-09-11)
+---
 
-Confirmed on Docker 29 / real findmnt output: for a bind mount of a *subdirectory* of a ZFS
-dataset (not the dataset's own root mountpoint - e.g. Unraid binding /var/lib/docker from
-`<pool>/system/docker`), `findmnt -o SOURCE` reports `dataset[/subpath]`, not a bare dataset
-name. That whole string was being taken as the dataset name verbatim - `pin/system[/docker]`,
-which is not a valid ZFS dataset name and would never match anything. Fixed by stripping
-everything from `[` onward before returning it. Does not affect the common case (bind mount of
-a path that sits directly inside an already-mounted dataset, no separate bind-mount of a
-subdirectory involved) - verified those still resolve unchanged.
+## 7. Bug log
 
-## Critical: SIGTERM deferred behind a blocking docker stop (2026-09-11, found via manual array-stop test)
+One line per bug: what went wrong → what fixed it. "live" = found on the production box, "VM" = on
+the Unraid test VM.
 
-`guard_quiesce` ran `docker stop -t $TIMEOUT "$c"` as a plain foreground command. Bash defers a
-trapped signal until the current foreground command returns - so a container that ignores
-SIGTERM (`docker stop` then blocks for its full timeout) would swallow `stopping_svcs`' own
-SIGTERM for that entire duration. `stopping_svcs` itself only waits up to 60s before escalating
-to SIGKILL, which cannot be trapped. If `DOCKER_STOP_TIMEOUT` is close to or exceeds that 60s
-window (the field case: 61s, deliberately or not), the SIGKILL race can win - the resume trap
-never runs, and the container is left down after an array stop. Reproduced directly on the live
-box: SIGTERM sent 1.5s into an 8s-blocking stop, script did not react for the full ~8-9s.
-
-Fixed by running `docker stop` in the background and `wait`-ing on it instead: unlike a
-synchronous foreground command, `wait` on a background job is documented to return immediately
-when a trapped signal arrives, with the trap firing right after. Same test after the fix: exit
-in ~1s instead of ~9s, container resumed. Added as a permanent check in `test/run.sh`
-("SIGTERM during a blocking docker stop") using the simulator's new per-container `stop_delay`.
-
-`guard_resume`'s `docker start` calls remain plain foreground commands - deliberately not
-hardened the same way: they run only from inside the trap handler itself (once signal handling
-is already in progress), a much narrower and harder-to-fully-close window, and resume is
-normally fast. Not chased further; the quiesce-phase case was the one with a real, reproduced
-field impact.
-
-## Target fields are always a root now (2026-09-11)
-
-Previously `target_for()` special-cased a single-dataset schedule: the configured
-`local_target`/`remote_target` `.dataset` value was used as the literal destination, only
-getting `/<basename>` appended when a schedule had *multiple* source datasets. That meant the
-field's meaning was inconsistent (literal path vs. root) depending on schedule shape, and a
-single-dataset schedule could not share a target root with another schedule without a manual
-full-path workaround - exactly the trap that caused the early "shares no snapshot/bookmark"
-confusion during testing (pre-creating what was meant to be a literal destination).
-
-`target_for()` is now unconditional: `echo "$1/${2##*/}"`, always root+basename, regardless of
-dataset count. PRECHECK's existence check moved with it - it now checks the configured value
-itself (the root), not its dirname, since `zfs receive` creates exactly one new leaf and only
-ever needs its immediate parent (the root) to already exist. `target_parent_status`/
-`target_parent_create` (api.php) simplified the same way: no more dirname math, they check/create
-the passed dataset directly. `zfs_target_parent()` (zfs.php) is gone, no longer needed.
-
-This is a breaking semantic change for any schedule that had a target configured under the old
-rules with a multi-level path meant as a literal destination - review existing schedules'
-local/remote target values after upgrading. No production schedule existed yet when this changed.
-
-## QC pass 2026-09-11 (second) - the root refactor left four call sites behind
-
-Changing `target_for()` to always append the basename (previous entry) turned out to be an
-incomplete refactor: the same `<root>/<basename>` rule was open-coded in four other places, each
-still carrying the old "single source dataset -> use the configured value literally" special
-case. None of them would have failed loudly - they'd silently point at the wrong dataset.
-
-| Sev | Where | Effect |
+| Date | Area | Bug → fix |
 |---|---|---|
-| high | `shive_snapshot_locations()` (config.php) | the important-flag star would set/clear the property on the wrong target dataset (or find nothing) for any single-dataset schedule - i.e. the common case |
-| med | `prune_preview` (api.php) | preview showed keep/destroy for a dataset the real prune never touches |
-| med | `fillDs()` (shive.js) | snapshot browser offered only the remote *root* for browsing, which by definition holds no snapshots - remote backups were unreachable from the GUI |
-| low | `test_remote` (api.php) | probed `dirname(root)` instead of the root; wrong thing reported as reachable |
-
-Fixed by introducing **one** PHP-side definition, `shive_target_for($root, $source)` in
-config.php, and routing every PHP call site through it; `fillDs()` derives its list from the
-schedules it already has. The shell side keeps its own one-liner `target_for()` in shive-run
-(crossing the PHP/shell boundary for this would cost a subprocess per dataset per run) - the two
-are documented as a matched pair in both files. `test/run.sh` now pins the rule from both sides
-("root semantics are consistent everywhere"), so a future divergence fails the suite instead of
-silently mis-targeting.
-
-Also fixed: `br.init()` never populated the shared `schedules` variable (only `sched.load()` did),
-so opening the Snapshots tab directly left `fillDs()` without the data it now needs.
-
-## QC pass 2026-09-11 (third) - two product bugs, both about resilience
-
-**1. Orphaned `docker stop` kept the schedule lock (high).** The previous QC round backgrounded
-`docker stop` so a trapped SIGTERM wouldn't be deferred. A backgrounded process inherits every
-open fd - including fd 9, the schedule's `flock`. So if a run was killed (SIGKILL, OOM, power)
-while a stop was in flight, the orphaned child held the lock until it finished; the *next*
-scheduled run then hit `another job holds lock` and exited 75 - a backup that silently never
-happened and never raised an error. Fixed with `9>&-` on the background command. Proven both
-ways in the simulator: without it the orphan is visible in `/proc/<pid>/fd` holding the lock and
-the next run is skipped; with it the lock is free immediately and the next run proceeds.
-
-**2. One missing source dataset failed the whole schedule (medium).** PRECHECK treated a
-non-existent source dataset (or a source pool that isn't ONLINE) as fatal for the entire run. On
-a multi-dataset schedule, deliberately destroying one dataset therefore silently stopped backups
-for all the others too. Now: skip it with a warning, keep going with what's left, and fail hard
-only when nothing remains (`no source dataset available`). The run reports `warning`, so the
-tile and notification still surface it.
-
-Also confirmed by testing the previously untested multi-dataset path end to end: three sources
-under one root each get their own `<root>/<basename>` target, the important-flag star resolves to
-the correct target only, prune_preview covers all six locations, all three sends go incremental,
-and a basename collision is rejected at save time. A destroyed target dataset self-heals via a
-full send on the next run.
-
-Test-harness notes from this round: `test/run.sh` grew to 93 checks. Two harness (not product)
-defects were fixed while investigating: the crash-recovery section depended on an earlier
-section's cleanup of the fake docker state (which the fake's read-modify-write could race), and
-the DR check picked the newest *source* snapshot and looked for it on the *target*, where
-`--no-send` sections meant it might never have been replicated. Both now set up their own
-preconditions. Occasional single-check flakes under sandbox load remain - see test/README.md.
-
-## Catch-up misfired for never-run schedules (2026-09-11, reported live)
-
-`cli.php catchup` used `PHP_INT_MAX` as the "age" of a schedule that has never run, so it always
-looked infinitely overdue - any reboot immediately ran every enabled schedule that hadn't fired
-yet, regardless of whether its actual scheduled time had passed. A schedule created at 14:00 for
-"daily at 00:00" would fire the moment the array started, not at the next midnight.
-
-Fixed with a `created` timestamp (new field, immutable once set, same pattern as `id`): for a
-never-run schedule, age is now measured from creation, not from negative infinity. A schedule
-created 10 minutes ago no longer looks 24h overdue; one that has genuinely existed, enabled,
-for longer than its own interval without ever firing still catches up correctly (verified both
-ways). Schedules saved before this field existed get it backfilled from the schedule file's own
-mtime on next load - an approximation (their real creation time isn't recoverable), but it stops
-the immediate-refire behaviour going forward instead of leaving it broken forever for pre-existing
-schedules.
-
-Found while adding the regression test: the "genuinely overdue" case runs a real job in the
-background, which (a) sends its own success notification and (b) leaves a real snapshot behind
-after the test schedule is deleted (snapshots intentionally outlive their schedule) - both had to
-be cleaned up explicitly so the test doesn't leak state into later sections (it was quietly
-shifting "which snapshot is oldest" for the important-flag section, which cascaded into five
-unrelated-looking failures until traced back).
-
-## QC pass 2026-09-11 (fourth) - cleanup + one validation gap
-
-Focus of this round was removing things rather than adding them.
-
-**Removed as dead code** (verified unreferenced first, not assumed):
-- `human_bytes()` in zfs.php - the GUI formats sizes in JS, this was never called.
-- `op=schedule` (read one schedule) - nothing read it; the GUI works from `op=schedules`.
-- `op=schedule_rename` and `shive_schedule_rename()` - renaming became an ordinary save once the
-  schedule id started travelling with the payload; the separate path had no remaining caller.
-  Note this supersedes the "Renaming a schedule" section further up: there is no rename op now.
-- `cli.php schedule-list` - no caller.
-
-**Deduplicated:** `showLinked()` in the GUI reimplemented the container-matching rule
-(dataset equality plus the recursive child-path case) in JavaScript, because the editor has
-unsaved state and `op=linked` only accepted a saved schedule id. That is the same
-two-implementations-of-one-rule shape that caused the earlier `target_for()` drift, so
-`op=linked` now also accepts `datasets` + `recursive` directly and the JS just renders what the
-server returns. The rule lives in `docker_linked()` only.
-
-**Deduplicated:** the list of derived fields (`tag_prefix`, `cron_expr`, `spec`, ...) that must
-never be persisted was written out twice, in two different orders. Now `shive_strip_derived()`,
-used by both persist paths - a future derived field is added in one place.
-
-**Validation gap (the one real finding):** source datasets were strictly validated, but backup
-*target* roots, the remote host, the remote user and the port were not validated at all. These
-reach an ssh command line, so a value like `h; rm -rf /` as a hostname would have been passed on
-to ssh. Not a privilege-escalation issue - only someone who already has Unraid root can configure
-a schedule - but inconsistent, and it let plain typos (a space in a dataset path) fail at run time
-instead of at save time. All four now get the same shape checks sources already had, with
-regression tests covering both the hostile inputs and the legitimate ones that must still pass.
-
-Suite: 104 checks.
-
-## QC pass 5 (2026-09-12) - unbounded growth, flash wear, last duplicated rule
-
-**Unbounded runtime files (medium).** Nothing ever removed run logs
-(`LOG_DIR/<id>/*.log`) or retired run state (`/var/local/shive/state/*.done.json`,
-`*.recovered.json`). Both live in RAM so a reboot clears them, but within one uptime an hourly
-schedule adds 24 of each per day per location - a slow climb on a server that stays up for
-months, for files nobody reads after the fact. `shive-recover` (which already runs regularly and
-already cleaned expired restore clones) now caps them: newest 200 logs per schedule, newest 50
-retired state files. The History tab only ever showed recent runs anyway.
-
-**Flash wear (low).** `shive_cron_write()` rewrote `/boot/config/plugins/shive/shive.cron`
-unconditionally, and it runs on every array start and every schedule save - on a USB stick.
-Now the write is skipped when the file already contains exactly that content.
-
-Worth recording how the first attempt at this was wrong: the obvious optimisation is to return
-early when everything already looks right, including `/etc/cron.d/root` already containing our
-line. The suite immediately failed the "cron fallback when installed under another .plg name"
-check - because `/etc/cron.d/root` can be *stale* for reasons unrelated to our file's content
-(the plugin installed under a different .plg stem changes where `update_cron` even looks), so
-trusting it to decide whether to re-verify defeats the fallback that exists precisely for that
-case. Corrected to skip only the flash write, never the verification.
-
-**Last duplicated rule.** `shive-prune` derived the snapshot tag prefix from the schedule JSON
-(`.tag_prefix`, i.e. from `shive_tag_prefix()` in PHP), but `shive-run` and `shive-send` rebuilt
-the same string from a literal. All three now read `.tag_prefix` - each already had the JSON in
-hand, so this costs nothing. A regression check asserts no script reconstructs it from a literal
-again. As of this round there is no rule left that is implemented in both PHP and shell.
-
-Suite: 109 checks.
-
-## QC pass 6 + release prep (2026-09-12)
-
-**Linter noise cleared so real warnings are visible.** shellcheck reported ~18 findings, all of
-them false positives of two kinds: SC2034 for variables that are read by the sourced helpers in
-`lib/common.sh` rather than locally, and SC2046 for deliberate word splitting (the
-`$( [ cond ] && echo --flag )` idiom for optional arguments, and `recv_cmd`/`t_ssh_cmd` printing a
-command line meant to be split and executed). Annotated with targeted `# shellcheck disable`
-directives explaining *why* each is intentional. A linter that always prints 18 warnings is a
-linter nobody reads.
-
-Worth noting how that went wrong first: one directive was placed in front of an individual `case`
-branch, which is invalid - shellcheck reported SC1073/SC1072 *parse errors*, i.e. it could no
-longer analyse the file at all. `bash -n` passed it happily, so syntax checking alone would not
-have caught it. Moved to precede the whole `case` statement.
-
-Added for publication: MIT `LICENSE`, `.gitignore` (build output stays out of the repo; packages
-are release assets), install URL and badges in both READMEs, and the release procedure documented
-in README.md.
-
-## Dataset exclusions (2026-09-14)
-
-Recursive schedules can exclude child datasets, at two levels: `exclude_datasets` on the schedule
-(no snapshot at all) and `exclude_datasets` per target (snapshot taken, just not sent there).
-Target lists are **additive** - a dataset with no snapshot cannot be replicated regardless, so a
-target can only ever subtract further. `shive_schedule_load()` derives `exclude_effective` per
-target (schedule-level ∪ target-level) so the shell side never merges the two lists itself.
-
-Implementation notes:
-- `zfs snapshot -r` has no exclude option. With exclusions, the tree is enumerated and every
-  wanted dataset passed to **one** `zfs snapshot` call - that form is atomic, so the point-in-time
-  guarantee `-r` gives is preserved. (Snapshotting them one call at a time would not be.)
-- `zfs send -R` likewise cannot skip datasets, so with exclusions each dataset is sent
-  individually, parents first (`zfs list` order), reusing the per-dataset base selection that
-  already existed for the bookmark-fallback path. **Without** exclusions the tested `-R` path is
-  used unchanged - the new code only runs when someone actually configured an exclusion.
-- Validation rejects exclusions that aren't below a source, that are a source themselves, or that
-  don't exist - an exclusion matching nothing silently excludes nothing, which is the failure mode
-  worth catching at save time. The existence check is skipped when ZFS isn't answering, so a
-  stopped array can't block saving a valid schedule.
-
-GUI detail: the per-target lists only offer datasets that still have a snapshot - anything already
-excluded at the schedule level is dropped from them, since "additionally skip when sending" is not
-a choice that exists for a dataset that was never snapshotted. The lists therefore re-render when a
-snapshot exclusion is ticked, and `edit()` calls `excludeUI()` a second time after applying a saved
-schedule's snapshot exclusions (the first call runs before they are set, so the target lists would
-otherwise open unfiltered).
-
-**Bug found while testing this:** picking the snapshot name before knowing which datasets are
-involved. `snap_name` only checked the first source dataset's subtree for a same-minute collision,
-but `zfs snapshot` fails the *entire batch* if any one name already exists - so a collision on a
-second source dataset, or on a tree reshaped by exclusions, failed the run. The name is now chosen
-after the dataset list is built and checked against every dataset in it.
-
-## Two bugs in the exclusion feature's dry-run/first-run path (2026-09-15, reported live)
-
-Both surfaced together on a real dry-run of a schedule with a target-level exclusion, against a
-target root that existed but whose per-dataset child had never actually been created (nothing had
-ever really been sent there yet - a first-time dry-run is exactly this situation for everyone).
-
-**1. `do_send()`'s exclusion-aware per-dataset branch checked whether the real snapshot
-`$d@$SNAP` existed to decide "was this excluded from the snapshot" - but a dry-run never creates
-that snapshot for real (only logs that it would). Every dataset therefore silently failed that
-check and was skipped, so a dry-run of any schedule with exclusions showed literally nothing
-under SEND_LOCAL/SEND_REMOTE: no sends, no exclusion log lines, no error - useless for exactly
-the thing dry-run exists for (verifying what a schedule would do before running it for real).
-Fixed by checking membership in `EXCLUDE_SNAP` (the actual configured exclusion list) directly,
-which is correct in both dry-run and real runs; the live snapshot-existence check still runs, but
-only outside dry-run, to catch the unrelated (and very narrow) case of a dataset appearing in the
-tree after snapshotting but before sending.
-
-**2. `shive-prune`'s classification pipe only neutralized `grep`'s exit code for zero matches
-(`grep ... || true`, from an earlier fix) - it did nothing for the *first* stage of the pipe,
-`zfs list`, failing outright when the location's dataset doesn't exist at all. Under `pipefail`
-that propagates straight to `|| die "retention classification failed"`, a FATAL for a state
-(nothing has ever been sent here yet) that is entirely normal - a first-ever dry-run against any
-target hits it every time, and so would a real run whose send this time was skipped or failed.
-Fixed by checking existence up front and reporting it the same way an existing-but-empty dataset
-already is - "nothing to prune yet" - instead of dying.
-
-Both were latent since exclusions were added five days earlier; nobody had dry-run a schedule with
-a target-level exclusion against a not-yet-populated target until now. Added as permanent checks;
-suite: 136.
-
-## Replication base lost on the TARGET side (2026-09-21)
-
-Question: can retention or a user delete the common base and break replication? Answer,
-verified in code and simulator:
-
-- **Source side, automatic or manual:** fully handled. Every successful send refreshes a bookmark
-  on the source at the snapshot just sent; bookmarks survive their snapshot's deletion, and
-  `shive-send` falls back to them. Verified live earlier on the real box.
-- **Target side, Shive's own retention - even set much shorter than the source:** cannot hit it.
-  `retention_plan()` always keeps the newest snapshot, and the newest on a target is by
-  construction the one the source bookmark points to (it is refreshed on every send).
-- **Target side, by hand or by another tool:** was the one real gap. The bookmark path went ahead
-  without checking the target, and `zfs receive` then refused with "most recent snapshot of X does
-  not match incremental source" - safe (nothing received, nothing diverges) but not actionable.
-
-Now, before any bookmark-based send, `bm_check()` compares by **GUID**: a bookmark carries its
-origin snapshot's GUID, and a snapshot keeps its GUID through send/receive. Two distinct outcomes,
-each with its own plain-language explanation and recovery step: origin gone from the target (reset
-replication for that target), or a foreign snapshot newer than it on the target (destroy that
-snapshot). `zfs receive` is not even attempted. The reason is also carried into the recorded error
-via `send_failure_reason()`, so it shows up in the notification and History tab, not only in the
-log file.
-
-**Second bug found while building the test for this.** The "target already has @snap - nothing to
-send" short-circuit compared snapshot **names** only. Names carry only the minute, so once the
-source's snapshots are gone, a new snapshot can reuse a name still sitting on the target. Shive
-then reported success, sent nothing, and moved the bookmark to a snapshot the target does not have
-- a silent failure reported as success. Now also verified by GUID; a same-named but different
-snapshot is refused with an explanation. A genuine retry (same GUID) is still "nothing to send".
-
-**Simulator fidelity.** The ZFS simulator had no GUIDs and accepted a bookmark-based incremental
-into any target unconditionally - so neither failure could ever have been reproduced by the suite.
-It now assigns a GUID per snapshot, preserves it through send/receive, copies it into bookmarks, and
-refuses a bookmark receive whose origin isn't the target's newest snapshot, like real ZFS. All
-cases are driven through `shive-send` with explicitly named snapshots so none depends on the wall
-clock. Suite: 143.
-
-One unexplained single failure of the "foreign newer snapshot" check on the first suite run after
-adding it; not reproduced in the next three runs, and the case has no timing dependence. Noted
-rather than guessed at.
-
-## Excluding a dataset did not exclude its container from stop/resume (2026-09-24, reported live)
-
-Question from the field: excluding a child dataset from the snapshot (e.g. to temporarily leave a
-container out of the backup) - does the container still get stopped and restarted? It did, and
-pointlessly: `docker_linked()` matched a container's bind-mount path against the schedule's
-`datasets`/`recursive` alone, with no awareness of `exclude_datasets`. A container whose entire
-matching dataset was excluded from the snapshot was still identified as linked and still quiesced
-around a snapshot that no longer contained any of its data - downtime with no backup benefit.
-
-Fixed: `docker_linked()` takes an `$exclude` list and skips a bind-mount whose dataset is excluded
-(or sits below an excluded one, matching the same rule `is_excluded()` uses elsewhere) before
-matching it against the schedule's datasets. A container with another, non-excluded mount is still
-linked for that mount's sake - only the specific excluded relationship stops counting.
-
-Threaded through every caller: the real run (`cli.php linked`, called by `guard_prepare()` - the
-actual code path `shive-run` uses to decide who to stop), the saved-schedule API path, and the
-editor's live "Show linked containers" preview (which now sends whatever exclusions are currently
-ticked, even before the schedule is saved, so the preview cannot disagree with what a real run
-would do).
-
-**Sandbox note, not a code issue:** this session started from a fresh container after the previous
-one reset. The repo tarball's exec bits did not survive re-packaging/download - every script under
-`scripts/`, `event/`, and every fake binary in `test/` had lost +x, which cascaded into 57 unrelated
--looking test failures (starting from the very first real `shive-run` invocation) until traced back
-to `test/zpool` specifically reporting every pool "MISSING". Restored with `chmod +x` throughout;
-worth remembering for any future fresh-sandbox start. Suite: 147.
-
-## Exclusion checkboxes looked like normal selection (2026-09-24)
-
-A checked checkbox reading as "excluded" is backwards from how a checkbox normally reads
-("checked = included/selected"), and the three exclusion lists used plain native checkboxes -
-same blue checkmark as the dataset picker above them that means the opposite thing. Given a
-distinct class (`shive-excl`) and restyled: `appearance:none`, plain bordered box at rest, red
-fill with a white minus (not a checkmark) when checked. Only the three exclusion lists
-(`f-exclude`, `f-local-exclude`, `f-remote-exclude`) go through the render() helper that assigns
-this class; the dataset-inclusion picker uses its own `f-ds` class and is untouched.
-
-## Full-code QC pass (2026-09-24)
-
-Every script and PHP file read end to end, not only recent changes. Findings, all fixed with
-regression checks (suite 147 -> 173):
-
-**grep -q inside pipelines under pipefail (the important one).** `grep -q` exits at the first
-match and closes the pipe; a writer still writing gets SIGPIPE (141) and `pipefail` reports the
-whole pipeline as failed although grep matched. Timing-dependent - this was the "unexplained"
-intermittent failure of the target-base test seen in two sessions; captured evidence showed the
-bookmark GUID present on the target while `bm_check` reported it gone. Six sites. Worst: the orphan
-sweep in shive-prune, where a false "no parent twin" deletes a valid child snapshot (in practice
-only with very long snapshot lists, but correctness must not depend on pipe-buffer sizes).
-Deterministic proof with a >64 KB list: old pattern 0/20, `grep -x ... >/dev/null` 20/20. A static
-rule in test/run.sh rejects the pattern from now on; the reason is documented in common.sh.
-
-**guard_resume** kept a failed attempt's `resume_failed` and error after a later retry (from
-finalize) succeeded -> "containers still DOWN" for running containers. Cleared on success, recorded
-as a warning. `RESUME_RETRY_DELAY` (default 5) makes the retry backoff tunable for tests.
-
-**Restore.** Rollback: `zfs rollback -r` destroys every newer snapshot and bookmark, including the
-pre-restore snapshot taken just before it - which the notification and the GUI confirm dialog both
-promised as an undo point. Rollback now takes none and says plainly there is no undo. DR: backup
-targets carry readonly=on and a -R stream brings it back, so the restored dataset was read-only;
-received with `-x readonly`. File-restore dry-run no longer creates the destination directory.
-Backup runs and dataset restores exclude each other via `active_runs()` (a run would otherwise
-resume its containers in the middle of a restore).
-
-**Delete button** could remove the newest snapshot on a backup target - the base of the next
-incremental. Refused with an explanation (the source side is fine, the bookmark covers it). The
-"base lost" message no longer claims only other tools can cause this.
-
-**Cross-schedule collisions.** Basename uniqueness was checked within one schedule only; two
-schedules sharing a root with `pin/appdata` and `kilderkin/appdata` both wrote `<root>/appdata`.
-Rejected at save time, naming the other schedule.
-
-**Settings** are sourced by bash: values were double-quoted with only `"` removed, so `$(...)` and
-backticks still expanded, and numeric fields were only limited by browser min/max. Strict per-key
-validation server-side, values written single-quoted. Not a privilege boundary (only root-equivalent
-admins can save settings), but a correctness one.
-
-**LOG_DIR scope.** Housekeeping deleted old `.log` files in every subfolder of the configurable
-LOG_DIR, and the log API listed/read them - pointing LOG_DIR at /var/log would have reached system
-logs. Both now only touch `<LOG_DIR>/<6-hex id>/`.
-
-**Smaller:** browse path filter allowed `..` after the snapshot prefix; recovery hints leaked the
-internal `t_exec` name and did not say which host to run commands on; a resume token that can never
-complete failed every run without mentioning `zfs receive -A`; the old bookmark was dropped even
-when there was no new snapshot to bookmark; dry-run skipped the orphan sweep silently;
-`state_set` leaked a temp file when jq failed.
-
-## Container start order and post-start wait (2026-09-24/25)
-
-Stop and start both ran in discovery order, so a dependency chain (redis before the app) was luck.
-Added `order` and `wait` per container in `mappings.json`, next to the existing `ignore`/`datasets`
-overrides - a dependency is a property of the containers, not of a schedule, so per-container and
-global beats per-schedule (which would have to be restated in every schedule and could be made
-self-contradictory). Start is ascending by order; **stop is its exact reverse**, derived rather
-than configured separately, because a second list could drift out of sync with the first. Equal
-order keeps the name-sorted discovery order, so runs stay deterministic. `wait` sleeps after a
-container that actually came up, and is skipped on the last one (it would only delay the run's end).
-Values are clamped and sanitised in `docker_mappings_save()` rather than trusting the browser's
-own field limits, as with every other GUI-written config. `state_get()` now forwards extra jq
-arguments (needed for the per-container `--arg n` lookup).
-
-**Bug found while testing this:** a dry-run set `.quiesced=true` before its DRY-RUN branch, i.e.
-claimed containers were stopped when nothing was, and never retired its state file (finalize's
-cleanup was inside `if [ "$DRY_RUN" != 1 ]`). `shive-recover` keys off exactly `quiesced &&
-!resumed` to find a run that died with containers down - so a dry-run killed halfway looked
-identical to that and made recover "resume" containers nothing had ever stopped. Now only real
-runs set the flag, and a dry-run removes its state file on exit.
-
-**Second bug, introduced by that fix and caught by the suite immediately:** `guard_resume` returns
-early unless `.quiesced` is true - which a dry-run no longer sets, so the dry-run silently stopped
-showing its start plan. Dry-runs now bypass that guard: the preview is the entire point of a
-dry-run.
-
-## Start order as a drag & drop list, container icons (2026-11-22)
-
-The number fields for `order` were hard to read once more than a handful of containers had one.
-The Containers tab now shows two lists - the sequence and the unordered pool - and the GUI maps
-position *i* to `order = (i+1)*10` on save (step 1 if more than 99 containers are in the sequence,
-because `order` is clamped to 999). The **storage format and the runner are unchanged**, so every
-existing `mappings.json` keeps working and the run.sh order checks still pin the semantics. The
-pool is shown honestly as "starts first, A-Z": `sort_by(.order // 0)` puts order 0 before any
-positive order. Containers that are currently missing keep the order they had on save.
-
-Drag & drop uses pointer events, not the HTML5 drag API, which does nothing on touch screens.
-The grip is the only drag handle (`touch-action:none` there) so a phone can still scroll the page
-by swiping the rest of a row. Up/down/remove buttons and Alt+arrow keys cover keyboard use.
-
-Icons come from Unraid's own local icon cache (`docker_icon_file()`: RAM copy, docker.img copy,
-flash copy) through `api.php?op=icon`, the one non-JSON op. It never fetches the template's icon
-URL (no network from a settings page), validates the name against Docker's name rule (no `/`, no
-leading `.`) and only returns real PNGs under 1 MiB, so it cannot be turned into a file reader.
-
-## Release process: local build in a pinned container (2026-09-28)
-
-A release is built once, by hand, in a pinned container (`python:3.12-slim` by digest, plus
-`libxml2-utils`), and that exact file is attached to the GitHub release. The MD5 in `shive.plg` is
-computed from the same file, so it matches the published package by construction and nothing has to
-be reproduced on a second machine. There is no tag-triggered build.
-
-Why not build in CI: a design in which the runner built the package and the MD5 committed in
-`shive.plg` had to match it failed repeatedly. Identical sources gave different MD5s on different
-machines (three different values across two machines). The cause is believed to be differences in
-the xz/liblzma builds; it was not proven. Checking that a published package matches `shive.plg` is
-cheap, producing identical bytes on two machines is not, so the process only relies on the former.
-
-The package is assembled with Python's `tarfile` and `lzma` modules instead of the platform's tar
-(bsdtar on macOS does not know GNU tar's `--sort`): entries in sorted order, mtime/uid/gid zeroed,
-fixed xz parameters. Four builds in the pinned image produced the same MD5, and the package
-installed on the live Unraid box. Not verified: identical bytes on another architecture or liblzma
-build (the image ran as aarch64 on an Apple-silicon Mac); the process does not depend on it.
-
-Notes:
-
-- `build.sh` discarded xmllint's stderr and ran the check after `shive.plg` had already been
-  patched, so a missing `xmllint` (the slim image has none) was reported as "shive.plg is not
-  well-formed XML". It now checks its tools up front and no longer hides the error. It also drops
-  macOS metadata files (`.DS_Store`, `._*`) from the package tree, since it packs the working
-  directory and not git; the built package was checked and contains none.
-- The suite must run in a copy of the checkout. It patches `test/docker` with `sed -i`, and on a
-  bind-mounted working tree that left the file modified (mode 755 to 644). Run that way, three tests
-  failed. In a copy with `procps` installed (`pkill` is used by the crash-recovery tests) the two
-  crash-recovery tests pass. Both changes were made at once, so which of them fixed those two was
-  not separated.
-- The remaining failure under Podman on macOS, "dataset restore rsync rc=0, .zfs preserved", is
-  `rsync -X` failing with `lsetxattr ... security.selinux: Operation not supported` inside the VM
-  (rsync exit code 23, so the restore reports rc=1). The restored content and the container resume
-  are correct. It is not a product bug as far as observed.
+| 2026-09-08 | shive-run | FINALIZE read the state file after retiring it → bogus "container resume FAILED" on every run; reads first now |
+| 2026-09-08 | shive-send | targets received without `readonly` mounted and drifted, breaking the next incremental → `-o readonly=on` |
+| 2026-09-08 | shive-send | bookmark fallback used `-R -i #bm` (unsupported) → bookmarks on every dataset, per-dataset fallback |
+| 2026-09-08 | shive-send | a snapshot already on the target went down the bookmark path → "nothing to send" |
+| 2026-09-08 | API | staging parsed only the last line of pretty JSON → Browse never worked; `jq -c` |
+| 2026-09-08 | zfs.php | `(int)$id` and a digits-only tag regex → hex ids shown as "(deleted)"; string keys, hex regex |
+| 2026-09-08 | catch-up, history | looked up status by name (files are id-keyed) → every schedule re-ran at boot, History "never ran" |
+| 2026-09-08 | restore | DR refused local targets; rsync copy-back tried to delete `.zfs` (rc 23) → fixed, `--exclude /.zfs/` |
+| 2026-09-08 | various | string compare of health levels, `LOG_FILE` not exported, browse regex for pool-root datasets, `test_remote` on a top-level dataset, docker template `\t`, unlocked recover |
+| 2026-09-10 | cron | `update_cron` never saw `shive-local.plg`'s file, and cron's PATH lacked `/usr/sbin` → verified install with fallback, full PATH |
+| 2026-09-10 | schedules | a wider name charset exposed an unquoted name in cron lines → files and cron keyed by id, name never reaches a shell |
+| 2026-09-11 | shive-prune | `grep` with zero matches under pipefail → spurious "prune failed"; `\|\| true` |
+| 2026-09-11 | snapshots | same-minute check on the parent only; orphaned child snapshots never pruned → tree-wide check, orphan sweep |
+| 2026-09-11 | schedules | a request could set its own id; `array_replace_recursive` merged lists by index → only known ids, lists verbatim |
+| 2026-09-11 | docker | `findmnt` reports `dataset[/subpath]` for a bound subdirectory → cut at `[` (live) |
+| 2026-09-11 | shive-run | foreground `docker stop` deferred SIGTERM → container left down after an array stop; background + `wait` (live) |
+| 2026-09-11 | targets | root vs. literal destination depended on the dataset count; four call sites drifted → always `<root>/<basename>`, one PHP helper |
+| 2026-09-11 | shive-run | orphaned `docker stop` held the schedule lock → next run skipped silently; `9>&-` |
+| 2026-09-11 | shive-run | one missing source failed the whole schedule → skipped with a warning |
+| 2026-09-11 | catch-up | a never-run schedule counted as infinitely overdue → `created` timestamp (live) |
+| 2026-09-11 | validation | target roots, host, user, port were not validated → same shape checks as sources |
+| 2026-09-12 | housekeeping | logs and retired state grew without limit; `shive.cron` rewritten on every save → caps, write if changed |
+| 2026-09-12 | shellcheck | a `disable` directive before a `case` branch is a parse error `bash -n` misses → moved before the `case` |
+| 2026-09-14 | exclusions | collision check on the first dataset only, `zfs snapshot` fails the whole batch → check every dataset |
+| 2026-09-15 | exclusions | dry run checked the snapshot it never made → showed nothing; `shive-prune` died on a not-yet-created target (live) |
+| 2026-09-21 | shive-send | base deleted on the target only gave a raw receive error; same-named snapshot reported "nothing to send" → GUID checks |
+| 2026-09-24 | docker | an excluded dataset still stopped its container (live) → exclusions in `docker_linked()` |
+| 2026-09-24 | shell | `... \| grep -q` under pipefail: SIGPIPE made matches fail at random (six sites, worst: the orphan sweep) → banned, static check |
+| 2026-09-24 | resume | a retry that succeeded kept `resume_failed` → cleared, warning |
+| 2026-09-24 | restore | rollback promised an undo snapshot it destroyed; DR result read-only; file dry run made a directory; runs and restores could overlap |
+| 2026-09-24 | delete | the newest snapshot on a target (next base) could be deleted → refused |
+| 2026-09-24 | schedules, settings | two schedules could write into the same target; settings expanded `$(...)` when sourced → refused, single-quoted |
+| 2026-09-24 | LOG_DIR | housekeeping and the log API reached every subfolder of LOG_DIR → id directories only |
+| 2026-09-25 | dry run | set `quiesced` and kept its state file → a killed dry run made recover "resume" containers |
+| 2026-11-26 | plg | `upgradepkg` skipped same-day re-releases (`sort -V`) → `--reinstall` (VM) |
+| 2026-11-26 | RDX setup | `wipefs -a` refuses an exFAT partition → `-af`; a failed `rename()` was ignored → write errors roll back (VM) |
+| 2026-11-26 | RDX run | an orphaned rsync inherited the dock lock → `6>&- 8>&-`; rsync tried to remove selinux labels → `Px` filter |
+| 2026-11-26 | RDX keys | the generated passphrase went into `jq --arg` (argv) → stdin |
+| 2026-11-26 | RDX dock | `eject -i` fails on the real dock, SMART only via `-d scsi` → `sg_prevent`, scsi first |
+| 2026-11-26 | GUI | Unraid styles `.green`, `span.warn` …; `confirm()` with "OK = copy, Cancel = overwrite" → own classes, labelled dialogs |
+| 2026-11-28 | RDX GUI | every tab's init runs on each page view, so the Keyring ping blocked every backup (live) → only while visible |
+| 2026-11-28 | assets | `?v=<mtime>` was always 0 (zeroed mtimes) → browsers kept old scripts (live); content hash |
+| 2026-11-28 | RDX | the key store could be a share source; ~30 messages untranslated; a failed cartridge left the light green (VM) |
+| 2026-11-28 | RDX run | a stale own snapshot of a dead run was read for ever → source mode, sweep (VM, F14) |
+| 2026-11-28 | RDX run | a busy pool left the cartridge open with a dead-end marker; array stop by `pkill -f` → marker + rescue, pid (VM, F13) |
+| 2026-11-28 | RDX run | a pulled cartridge hung the run → watchdog, `interrupted`, rescue on the next insertion (VM, F10) |
+| 2026-11-28 | shive-send | an RDX snapshot carried along by `-I` stayed on the target for ever → removed after the receive |
+| 2026-11-29 | zfs.php | an open cartridge's pool was offered as a dataset → left out of every list |
+| 2026-11-29 | RDX | taken label reported late; "1 min" for 4 s; stale keys left behind; `verify` said only `false`; a blank cartridge waited 20 s (VM, F5/F8/F12/F17/F19) |
+| 2026-11-29 | browser | folder names reached `onclick` with quotes unescaped → script in the admin's session; indices, `esc()` escapes quotes |
+| 2026-11-29 | cron | frequency, time, weekday and custom cron were checked only in the browser → `shive_timing_errors()` |
+| 2026-11-29 | shive-send | `for d in $(zfs list …)` broke on dataset names with spaces → `mapfile` |
+| 2026-11-29 | RDX shred | a header-less foreign cartridge of the same capacity could be overwritten → refused if it carries any signature |
+| 2026-11-29 | RDX run | skipped insertions were counted as runs (early scrub); a re-set-up retired cartridge said "data kept" |
+| 2026-11-29 | restore | a dataset restore's state file was never retired (or became a "crashed run") → `*.done.json` on every way out |

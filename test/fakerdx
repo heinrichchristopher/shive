@@ -1,0 +1,654 @@
+#!/usr/bin/env python3
+# Stateful simulator for the RDX module: an RDX dock with removable cartridges plus the block,
+# crypto and helper tools Shive drives on them. One file, dispatched by the name it is called
+# as (the other names in test/ are symlinks to it):
+#
+#   fakedock   control: insert/remove/press/state/reset (what a human does at the dock)
+#   cryptsetup luksFormat/luksAddKey/luksKillSlot/open/close/luksUUID/isLuks/luksDump/
+#              luksHeaderBackup/luksHeaderRestore/status   (LUKS2 semantics incl. stdin rules)
+#   sgdisk wipefs mkfs.exfat mount umount eject udevadm smartctl blkid lsblk partprobe at shred
+#
+# Model: every block device is a regular file. A file whose first line is "FAKEDEV <media> <part>"
+# stands for a cartridge (part = disk|part1|part2); its state lives in /tmp/fakemedia/<media>/
+# meta.json. Any other file (e.g. a 16 MiB verifier container) keeps its own LUKS state inline
+# after a "FAKELUKS" line. /dev/disk/by-id/<dock>-0:0[-partN] are symlinks into /tmp/fakedock/.
+# Open mappings are /dev/mapper/<name> files ("FAKEMAP <device> <name>"), tracked in
+# /tmp/fakecrypt.json.
+#
+# Leak check: cryptsetup records the SHA-256 of every key it is given. If any later argument or
+# environment variable hashes to a known secret, it logs to /tmp/fakecrypt-leaks.log and exits
+# 99 - a secret must only ever reach cryptsetup through stdin or a key file.
+import sys, os, json, hashlib, uuid, time, shutil, subprocess, signal, re
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+
+MEDIA = '/tmp/fakemedia'
+DOCKDIR = '/tmp/fakedock'
+DOCK = '/tmp/fakedock.json'
+CRYPT = '/tmp/fakecrypt.json'
+SECRETS = '/tmp/fakecrypt-secrets.json'
+LEAKS = '/tmp/fakecrypt-leaks.log'
+EVENTS = '/tmp/fakeudev.log'
+BYID = '/dev/disk/by-id'
+MAPPER = '/dev/mapper'
+MIB = 1048576
+
+def die(msg, rc=1):
+    print(msg, file=sys.stderr); sys.exit(rc)
+def jload(p, default):
+    try:
+        with open(p) as f: return json.load(f)
+    except (OSError, ValueError): return default
+def jsave(p, d):
+    tmp = p + '.tmp'
+    with open(tmp, 'w') as f: json.dump(d, f, indent=1)
+    os.replace(tmp, p)
+def sha(b): return hashlib.sha256(b).hexdigest()
+
+# ---------------------------------------------------------------- dock
+def dock():
+    d = jload(DOCK, None)
+    if d is None:
+        d = {'serial': 'FAKE_RDX_DOCK_0001', 'model': 'RDX', 'vendor': 'FakeTandberg',
+             'media': None, 'locked': False, 'events': 0, 'polling': True}
+        jsave(DOCK, d)
+    return d
+def dock_name(d): return 'usb-%s-0:0' % d['serial']
+def media_dir(mid): return os.path.join(MEDIA, mid)
+def media_meta(mid): return jload(os.path.join(media_dir(mid), 'meta.json'), None)
+def media_save(mid, m): jsave(os.path.join(media_dir(mid), 'meta.json'), m)
+
+def link(path, target):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    if os.path.lexists(path): os.unlink(path)
+    os.symlink(target, path)
+
+def dock_sync(d=None):
+    """Recreate /dev/disk/by-id links for the dock's current state."""
+    d = d or dock()
+    os.makedirs(DOCKDIR, exist_ok=True)
+    base = os.path.join(BYID, dock_name(d))
+    mid = d['media']
+    with open(os.path.join(DOCKDIR, 'disk'), 'w') as f: f.write('FAKEDEV %s disk\n' % (mid or '-'))
+    link(base, os.path.join(DOCKDIR, 'disk'))   # the disk node exists even without a medium
+    for p in ('part1', 'part2'):
+        lp = base + '-' + p
+        m = media_meta(mid) if mid else None
+        if m and p in (m.get('gpt') or {}).get('parts', {}):
+            pf = os.path.join(DOCKDIR, p)
+            with open(pf, 'w') as f: f.write('FAKEDEV %s %s\n' % (mid, p))
+            link(lp, pf)
+        elif os.path.lexists(lp):
+            os.unlink(lp)
+
+def event(action, extra=''):
+    d = dock(); d['events'] += 1; jsave(DOCK, d)
+    with open(EVENTS, 'a') as f:
+        f.write('%d %s %s %s\n' % (d['events'], action, dock_name(d), extra))
+    hook = os.environ.get('FAKEDOCK_HOOK') or (open('/tmp/fakedock.hook').read().strip()
+                                               if os.path.exists('/tmp/fakedock.hook') else '')
+    if hook:
+        env = dict(os.environ, FAKEDOCK_ACTION=action, ID_SERIAL=d['serial'], DEVNAME=os.path.join(BYID, dock_name(d)))
+        subprocess.run(['bash', '-c', hook], env=env)
+
+def new_media(mid, capacity):
+    os.makedirs(media_dir(mid), exist_ok=True)
+    m = {'id': mid, 'capacity': capacity, 'gpt': None, 'parts': {}, 'stale_parts': {},
+         'smart': {'health': 'PASSED', 'hours': 1234, 'loads': 56}, 'pool_extra_used': 0,
+         'scrub_errors': 0, 'fail': {}}
+    media_save(mid, m)
+    return m
+
+def cmd_fakedock(a):
+    d = dock()
+    if not a or a[0] == 'state':
+        print(json.dumps(d)); return
+    op = a[0]
+    if op == 'reset':
+        for p in (DOCK, CRYPT, SECRETS, LEAKS, EVENTS, '/tmp/fakeat.log'):
+            if os.path.exists(p): os.unlink(p)
+        shutil.rmtree(MEDIA, ignore_errors=True); shutil.rmtree(DOCKDIR, ignore_errors=True)
+        shutil.rmtree(BYID, ignore_errors=True)
+        if os.path.isdir(MAPPER):
+            for n in os.listdir(MAPPER):
+                if n != 'control': os.unlink(os.path.join(MAPPER, n))
+        dock_sync(dock()); return
+    if op == 'insert':          # fakedock insert <media-id> [capacity-bytes]
+        mid = a[1]
+        if d['media']: die('fakedock: a cartridge is already in the drive (%s)' % d['media'])
+        if not re.match(r'^[A-Za-z0-9_.-]+$', mid): die('fakedock: bad media id')
+        if not media_meta(mid): new_media(mid, int(a[2]) if len(a) > 2 else 10**12)
+        d['media'] = mid; jsave(DOCK, d); dock_sync(d); event('change', 'insert ' + mid); return
+    if op in ('remove', 'press'):   # remove = pulled out by hand (after an eject); press = eject button
+        if op == 'press' and d['locked']:
+            print('locked'); return
+        if not d['media']: return
+        busy = mapped_media()
+        if d['media'] in busy and op == 'press':
+            pass                # real drives eject even if a mapping is open; data is then gone
+        old = d['media']; d['media'] = None; jsave(DOCK, d); dock_sync(d); event('change', 'remove ' + old); return
+    if op == 'set':             # fakedock set <media> key=json-value   (failure injection etc.)
+        mid = a[1]; m = media_meta(mid)
+        if not m: die('fakedock: unknown media')
+        for kv in a[2:]:
+            k, v = kv.split('=', 1)
+            m[k] = json.loads(v)
+        media_save(mid, m); return
+    if op == 'media':           # fakedock media <id>  -> meta.json
+        print(json.dumps(media_meta(a[1]))); return
+    die('fakedock: unknown op ' + op)
+
+# ---------------------------------------------------------------- device resolution
+def resolve(path):
+    """-> ('media', mid, part) | ('file', realpath) | ('map', name) ; None if absent."""
+    if not os.path.lexists(path): return None
+    rp = os.path.realpath(path)
+    if not os.path.exists(rp): return None
+    try:
+        with open(rp, 'rb') as f: head = f.read(200)
+    except OSError:
+        return None
+    line = head.split(b'\n', 1)[0].decode('latin-1')
+    if line.startswith('FAKEDEV '):
+        _, mid, part = line.split()
+        return ('media', None if mid == '-' else mid, part)
+    if line.startswith('FAKEMAP '):
+        return ('map', line.split()[2])
+    return ('file', rp)
+
+def dev_get(r):
+    """Load the per-device state dict (luks/fs)."""
+    if r[0] == 'media':
+        m = media_meta(r[1]); return (m.get('parts') or {}).get(r[2], {}) if m else {}
+    if r[0] == 'file':
+        with open(r[1], 'rb') as f: data = f.read()
+        if data.startswith(b'FAKELUKS\n'):
+            return json.loads(data.split(b'\n', 2)[1])
+        return {}
+    return {}
+
+def dev_put(r, st):
+    if r[0] == 'media':
+        m = media_meta(r[1]); m.setdefault('parts', {})[r[2]] = st; media_save(r[1], m); return
+    if r[0] == 'file':
+        size = os.path.getsize(r[1])
+        payload = b'FAKELUKS\n' + json.dumps(st).encode() + b'\n'
+        with open(r[1], 'r+b') as f:
+            f.write(payload)
+            if size > len(payload): f.truncate(size)
+
+def dev_size(r):
+    if r[0] == 'media':
+        if not r[1]: return 0
+        m = media_meta(r[1]); cap = m['capacity']
+        if r[2] == 'disk': return cap
+        p = (m.get('gpt') or {}).get('parts', {}).get(r[2])
+        return p['size'] if p else 0
+    if r[0] == 'file': return os.path.getsize(r[1])
+    return 0
+
+def need_dev(path, rc=4):
+    r = resolve(path)
+    if r is None or (r[0] == 'media' and r[1] is None):
+        die('Device %s does not exist or access denied.' % path, rc)
+    return r
+
+# ---------------------------------------------------------------- secrets / leak check
+def secrets(): return jload(SECRETS, [])
+def remember(b):
+    s = secrets(); h = sha(b)
+    if h not in s: s.append(h); jsave(SECRETS, s)
+def leak_check(argv):
+    known = set(secrets())
+    if not known: return
+    vals = [('arg', x) for x in argv] + [('env:' + k, v) for k, v in os.environ.items()]
+    for where, v in vals:
+        for cand in (v, v.rstrip('\n'), v.strip()):
+            if cand and sha(cand.encode()) in known:
+                with open(LEAKS, 'a') as f: f.write('%s cryptsetup %s: secret passed via %s\n' % (time.strftime('%F %T'), argv[0] if argv else '?', where))
+                die('fake cryptsetup: SECRET LEAK via %s' % where, 99)
+
+# ---------------------------------------------------------------- cryptsetup
+def cs_opts(a):
+    o = {'kdf': {}}; pos = []; i = 0
+    with_val = {'--type', '--pbkdf', '--pbkdf-memory', '--pbkdf-parallel', '--iter-time', '--label',
+                '--key-file', '-d', '--key-slot', '-S', '--new-key-slot', '--header-backup-file',
+                '--cipher', '-c', '--key-size', '-s', '--sector-size', '--hash', '-h', '--keyfile-size', '-l',
+                '--new-keyfile', '--uuid', '--subsystem', '--timeout', '-t'}
+    while i < len(a):
+        x = a[i]
+        if x.startswith('--') and '=' in x:
+            k, v = x.split('=', 1); o[k] = v; i += 1; continue
+        if x in with_val:
+            o[x] = a[i + 1]; i += 2; continue
+        if x.startswith('-') and x != '-':
+            o[x] = True; i += 1; continue
+        pos.append(x); i += 1
+    for k in ('--pbkdf', '--pbkdf-memory', '--pbkdf-parallel', '--iter-time'):
+        if k in o: o['kdf'][k[2:]] = o[k]
+    o['key_file'] = o.get('--key-file', o.get('-d'))
+    o['slot'] = o.get('--key-slot', o.get('-S'))
+    return o, pos
+
+STDIN_BUF = None
+def stdin_all():
+    global STDIN_BUF
+    if STDIN_BUF is None: STDIN_BUF = sys.stdin.buffer.read()
+    return STDIN_BUF
+def stdin_lines():
+    return stdin_all().split(b'\n')
+
+def read_key(kf, line_no=0):
+    """Key from --key-file (whole file, '-' = whole stdin) or a typed passphrase: one stdin line."""
+    if kf is not None:
+        if kf == '-': return stdin_all()
+        try:
+            with open(kf, 'rb') as f: return f.read()
+        except OSError: die('Failed to open key file.', 1)
+    lines = stdin_lines()
+    return lines[line_no] if line_no < len(lines) else b''
+
+def unlock_slot(st, key, slot=None):
+    h = sha(key)
+    for n, s in sorted(st.get('slots', {}).items(), key=lambda x: int(x[0])):
+        if slot is not None and str(slot) != n: continue
+        if s['hash'] == h: return n
+    return None
+
+def luks_dump(st, path):
+    out = ['LUKS header information', 'Version:       \t2', 'Epoch:         \t%d' % st.get('epoch', 1),
+           'UUID:          \t%s' % st['uuid'], 'Label:         \t%s' % (st.get('label') or '(no label)'),
+           '', 'Keyslots:']
+    for n, s in sorted(st.get('slots', {}).items(), key=lambda x: int(x[0])):
+        out.append('  %s: luks2' % n)
+        out.append('\tPBKDF:      %s' % s['kdf'].get('pbkdf', 'argon2id'))
+        if 'pbkdf-memory' in s['kdf']: out.append('\tMemory:     %s' % s['kdf']['pbkdf-memory'])
+        if 'pbkdf-parallel' in s['kdf']: out.append('\tThreads:    %s' % s['kdf']['pbkdf-parallel'])
+    return '\n'.join(out)
+
+def fail_injected(r, op):
+    if r[0] != 'media' or not r[1]: return
+    m = media_meta(r[1])
+    if (m.get('fail') or {}).get(op):
+        die('fake: injected failure in %s' % op, int(m['fail'][op]) if str(m['fail'][op]).isdigit() else 1)
+
+def cmd_cryptsetup(a):
+    leak_check(a)
+    if a == ['--version']: print('cryptsetup 2.8.8-fake'); return
+    o, pos = cs_opts(a)
+    if not pos: die('cryptsetup: no action', 1)
+    act = pos[0]
+    crypt = jload(CRYPT, {})
+    if act == 'luksFormat':
+        dev = pos[1]; r = need_dev(dev); fail_injected(r, 'luksFormat')
+        key = read_key(o['key_file'] if o['key_file'] is not None else (pos[2] if len(pos) > 2 else None))
+        if not key: die('Nothing to read on input.', 1)
+        size = dev_size(r)
+        if size < 16 * MIB: die('Device %s is too small. (LUKS2 requires at least 16777216 bytes.)' % dev, 1)
+        st = dev_get(r)
+        st['luks'] = {'uuid': str(uuid.uuid4()), 'label': o.get('--label', ''), 'epoch': 1,
+                      'type': o.get('--type', 'luks2'),
+                      'slots': {'0': {'hash': sha(key), 'kdf': dict(o['kdf'], pbkdf=o['kdf'].get('pbkdf', 'argon2id'))}}}
+        st.pop('fs', None)
+        dev_put(r, st); remember(key); return
+    if act in ('luksAddKey', 'luksKillSlot', 'luksUUID', 'isLuks', 'luksDump', 'luksHeaderBackup',
+               'luksHeaderRestore', 'open', 'luksOpen'):
+        if act in ('luksUUID', 'isLuks') and os.path.isfile(pos[1]) and open(pos[1], 'rb').read(12) == b'FAKELUKSHDR\n':
+            # like the real cryptsetup, a header backup file can stand in for the device
+            if act == 'isLuks': sys.exit(0)
+            print(json.loads(open(pos[1]).read().split('\n')[1])['uuid']); return
+        dev = pos[1]; r = need_dev(dev)
+        st = dev_get(r); L = st.get('luks')
+        if act == 'isLuks': sys.exit(0 if L else 1)
+        if act != 'luksHeaderRestore' and not L: die('Device %s is not a valid LUKS device.' % dev, 1)
+        if act == 'luksUUID': print(L['uuid']); return
+        if act == 'luksDump': print(luks_dump(L, dev)); return
+        if act == 'luksHeaderBackup':
+            f = o.get('--header-backup-file') or die('missing --header-backup-file', 1)
+            if os.path.exists(f): die('Requested header backup file %s already exists.' % f, 1)
+            with open(f, 'w') as fh: fh.write('FAKELUKSHDR\n' + json.dumps(L) + '\n')
+            return
+        if act == 'luksHeaderRestore':
+            f = o.get('--header-backup-file') or die('missing --header-backup-file', 1)
+            with open(f) as fh: lines = fh.read().split('\n')
+            if lines[0] != 'FAKELUKSHDR': die('not a header backup', 1)
+            st['luks'] = json.loads(lines[1]); dev_put(r, st); return
+        if act == 'luksAddKey':
+            fail_injected(r, 'luksAddKey')
+            auth = read_key(o['key_file'], 0)
+            if unlock_slot(L, auth) is None: die('No key available with this passphrase.', 2)
+            if len(pos) > 2: new = read_key(pos[2])
+            else: new = read_key(None, 0 if o['key_file'] is not None else 1)
+            if not new: die('Nothing to read on input.', 1)
+            slot = o.get('--new-key-slot')
+            if slot is None:
+                slot = next(str(i) for i in range(32) if str(i) not in L['slots'])
+            elif str(slot) in L['slots']: die('Key slot %s is full, please select another one.' % slot, 1)
+            L['slots'][str(slot)] = {'hash': sha(new), 'kdf': dict(o['kdf'], pbkdf=o['kdf'].get('pbkdf', 'argon2id'))}
+            L['epoch'] += 1; dev_put(r, st); remember(new); return
+        if act == 'luksKillSlot':
+            fail_injected(r, 'luksKillSlot')
+            n = pos[2]
+            if n not in L['slots']: die('Keyslot %s is not active.' % n, 1)
+            auth = read_key(o['key_file'], 0)
+            if unlock_slot(L, auth) is None: die('No key available with this passphrase.', 2)
+            del L['slots'][n]; L['epoch'] += 1; dev_put(r, st); return
+        if act in ('open', 'luksOpen'):
+            if '--test-passphrase' not in o: fail_injected(r, 'open')
+            key = read_key(o['key_file'], 0)
+            if unlock_slot(L, key, o['slot']) is None: die('No key available with this passphrase.', 2)
+            if '--test-passphrase' in o: return
+            name = pos[2]
+            if name in crypt or os.path.exists(os.path.join(MAPPER, name)): die('Device %s already exists.' % name, 5)
+            os.makedirs(MAPPER, exist_ok=True)
+            with open(os.path.join(MAPPER, name), 'w') as f: f.write('FAKEMAP %s %s\n' % (os.path.realpath(dev), name))
+            crypt[name] = {'device': dev, 'real': os.path.realpath(dev), 'media': r[1] if r[0] == 'media' else None,
+                           'part': r[2] if r[0] == 'media' else None, 'uuid': L['uuid'],
+                           'readonly': '--readonly' in o}
+            jsave(CRYPT, crypt); return
+    if act in ('close', 'luksClose', 'remove'):
+        name = pos[1]
+        if name not in crypt: die('Device %s is not active.' % name, 4)
+        z = jload('/tmp/fakezfs.json', {})
+        for p, pm in (z.get('pools') or {}).items():
+            if pm.get('device') == os.path.join(MAPPER, name): die('Device %s is still in use.' % name, 5)
+        crypt.pop(name); jsave(CRYPT, crypt)
+        if os.path.exists(os.path.join(MAPPER, name)): os.unlink(os.path.join(MAPPER, name))
+        return
+    if act == 'status':
+        name = pos[1]
+        if name in crypt: print('/dev/mapper/%s is active.\n  type:    LUKS2\n  device:  %s' % (name, crypt[name]['device'])); return
+        print('/dev/mapper/%s is inactive.' % name); sys.exit(4)
+    die('fake cryptsetup: unsupported: %s' % ' '.join(a), 1)
+
+def mapped_media():
+    return {v.get('media') for v in jload(CRYPT, {}).values() if v.get('media')}
+
+# ---------------------------------------------------------------- partitioning / filesystems
+def cmd_sgdisk(a):
+    dev = a[-1]; r = need_dev(dev, 2)
+    if r[0] != 'media' or r[2] != 'disk': die('fake sgdisk: only whole fake disks', 2)
+    mid = r[1]; m = media_meta(mid); fail_injected(r, 'sgdisk')
+    new = {}; i = 0; zap = False; printit = False
+    while i < len(a) - 1:
+        x = a[i]
+        if x in ('-Z', '--zap-all'): zap = True; i += 1; continue
+        if x in ('-p', '--print'): printit = True; i += 1; continue
+        if x.startswith('-n'): n, start, end = (x[2:] or a[i + 1]).split(':'); new.setdefault(n, {})['range'] = (start, end)
+        elif x.startswith('-t'): n, t = (x[2:] or a[i + 1]).split(':'); new.setdefault(n, {})['type'] = t
+        elif x.startswith('-c'): n, c = (x[2:] or a[i + 1]).split(':', 1); new.setdefault(n, {})['name'] = c
+        i += 1 if len(x) > 2 else 2
+    if zap:
+        if m.get('gpt'):
+            m['stale_parts'].update(m.get('parts', {}))
+        m['gpt'] = None; m['parts'] = {k: v for k, v in m.get('parts', {}).items() if k == 'disk'}
+    if new:
+        gpt = m.get('gpt') or {'guid': str(uuid.uuid4()).upper(), 'parts': {}}
+        cursor = MIB
+        for n in sorted(new, key=int):
+            p = new[n]; start, end = p.get('range', ('0', '0'))
+            begin = cursor if start == '0' else int(start) * 512
+            if end == '0': size = m['capacity'] - begin - MIB
+            elif end.startswith('+'): size = units(end[1:])
+            else: size = int(end) * 512 - begin
+            gpt['parts']['part' + n] = {'start': begin, 'size': size, 'type': p.get('type', '8300'), 'name': p.get('name', '')}
+            cursor = begin + size
+            key = 'part' + n
+            stale = m.get('stale_parts', {}).pop(key, None)
+            if stale is not None: m['parts'][key] = stale     # old content comes back with the same layout
+        m['gpt'] = gpt
+    media_save(mid, m); dock_sync()
+    if printit:
+        g = m.get('gpt') or {'parts': {}}
+        print('Disk %s: %d sectors' % (dev, m['capacity'] // 512))
+        print('Number  Start (sector)    End (sector)  Size       Code  Name')
+        for k in sorted(g['parts']):
+            p = g['parts'][k]
+            print('   %s  %14d  %14d  %d  %s  %s' % (k[4:], p['start'] // 512, (p['start'] + p['size']) // 512 - 1, p['size'], p['type'], p['name']))
+    print('The operation has completed successfully.')
+
+def units(s):
+    mult = {'K': 1024, 'M': MIB, 'G': 1024 * MIB, 'T': 1024 ** 4}
+    return int(s[:-1]) * mult[s[-1].upper()] if s[-1].upper() in mult else int(s) * 512
+
+def cmd_wipefs(a):
+    dev = a[-1]; r = need_dev(dev, 1)
+    force = any(x in ('-f', '--force') or (x.startswith('-') and not x.startswith('--') and 'f' in x) for x in a[:-1])
+    st0 = dev_get(r)
+    # like the real wipefs: an exFAT boot sector on a partition reads as a nested DOS table
+    if r[0] == 'media' and r[2] != 'disk' and (st0.get('fs') or {}).get('type') == 'exfat' and not force:
+        die('wipefs: %s: ignoring nested "dos" partition table on non-whole disk device\nwipefs: Use the --force option to force erase.' % dev, 1)
+    if not any(x == '--all' or (x.startswith('-') and not x.startswith('--') and 'a' in x) for x in a[:-1]):
+        st = dev_get(r)
+        if 'luks' in st: print('%s: offset 0x0 type crypto_LUKS' % dev)
+        if 'fs' in st: print('%s: offset 0x3 type %s' % (dev, st['fs']['type']))
+        return
+    if r[0] == 'media' and r[2] == 'disk':
+        m = media_meta(r[1])
+        if m.get('gpt'): m['stale_parts'].update({k: v for k, v in m['parts'].items() if k != 'disk'})
+        m['gpt'] = None; m['parts'] = {}; media_save(r[1], m); dock_sync(); return
+    st = dev_get(r); st.pop('luks', None); st.pop('fs', None); dev_put(r, st)
+
+def files_dir(r):
+    if r[0] == 'media': return os.path.join(media_dir(r[1]), r[2] + '.files')
+    return r[1] + '.files'
+
+def cmd_mkfs_exfat(a):
+    dev = a[-1]; r = need_dev(dev, 1); fail_injected(r, 'mkfs')
+    label = a[a.index('-L') + 1] if '-L' in a else ''
+    if '-n' in a: label = a[a.index('-n') + 1]
+    st = dev_get(r); st.pop('luks', None)
+    st['fs'] = {'type': 'exfat', 'label': label, 'uuid': '%04X-%04X' % tuple(int.from_bytes(os.urandom(2), 'big') for _ in range(2))}
+    dev_put(r, st)
+    fd = files_dir(r); shutil.rmtree(fd, ignore_errors=True); os.makedirs(fd)
+    print('exFAT format complete!')
+
+MOUNTS = '/tmp/fakemounts.json'
+def cmd_mount(a):
+    real = shutil.which('mount', path='/usr/bin:/bin:/usr/sbin:/sbin')
+    pos = [x for i, x in enumerate(a) if not x.startswith('-') and (i == 0 or a[i - 1] not in ('-t', '-o'))]
+    if len(pos) == 2:
+        r = resolve(pos[0])
+        if r and r[0] == 'media': fail_injected(r, 'mount')
+        if r and r[0] in ('media', 'file') and dev_get(r).get('fs'):
+            mnt = pos[1]
+            if not os.path.isdir(mnt): die('mount: %s: mount point does not exist.' % mnt, 32)
+            if os.listdir(mnt): die('fake mount: mount point not empty', 32)
+            os.rmdir(mnt); os.symlink(files_dir(r), mnt)
+            ms = jload(MOUNTS, {}); ms[mnt] = pos[0]; jsave(MOUNTS, ms); return
+    os.execv(real, ['mount'] + a)
+
+def cmd_umount(a):
+    mnt = [x for x in a if not x.startswith('-')][-1].rstrip('/')
+    ms = jload(MOUNTS, {})
+    if mnt in ms:
+        os.unlink(mnt); os.makedirs(mnt); ms.pop(mnt); jsave(MOUNTS, ms); return
+    real = shutil.which('umount', path='/usr/bin:/bin:/usr/sbin:/sbin')
+    os.execv(real, ['umount'] + a)
+
+# ---------------------------------------------------------------- dock-side helpers
+def cmd_eject(a):
+    d = dock()
+    dev = [x for x in a if not x.startswith('-') and x not in ('on', 'off')]
+    if dev and os.path.realpath(dev[-1]) != os.path.realpath(os.path.join(BYID, dock_name(d))) \
+            and not dev[-1].startswith(os.path.join(BYID, dock_name(d))):
+        die('eject: unable to find device %s' % dev[-1], 1)
+    if '-i' in a:
+        d['locked'] = a[a.index('-i') + 1] == 'on'; jsave(DOCK, d)
+        print('eject: %s' % ('locked' if d['locked'] else 'unlocked')); return
+    if not d['media']: die('eject: no medium', 1)
+    if d['media'] in mapped_media(): die('eject: device busy (open LUKS mapping)', 1)
+    old = d['media']; d['media'] = None; d['locked'] = False; jsave(DOCK, d); dock_sync(d)
+    event('change', 'eject ' + old)
+
+def cmd_sg_prevent(a):
+    d = dock(); dev = a[-1]
+    if os.path.realpath(dev) != os.path.realpath(os.path.join(BYID, dock_name(d))): die('sg_prevent: %s: not the dock' % dev, 1)
+    if not d['media']: die('sg_prevent: no medium', 2)
+    d['locked'] = any(x.startswith('--prevent=') and x.split('=')[1] != '0' for x in a) and '--allow' not in a
+    jsave(DOCK, d)
+
+def cmd_udevadm(a):
+    if not a: die('udevadm: missing command', 1)
+    if a[0] in ('settle', 'trigger', 'control'):
+        with open('/tmp/fakeudevadm.log', 'a') as f: f.write(' '.join(a) + '\n')
+        return
+    if a[0] == 'info':
+        name = next((x.split('=', 1)[1] for x in a if x.startswith('--name=')), None)
+        if name is None and '-n' in a: name = a[a.index('-n') + 1]
+        if name is None: name = a[-1]
+        d = dock(); r = resolve(name)
+        if r is None: die('Unknown device "%s": No such device' % name, 4)
+        props = {'DEVNAME': name, 'SUBSYSTEM': 'block', 'ID_BUS': 'usb', 'ID_SERIAL': d['serial'],
+                 'ID_MODEL': d['model'], 'ID_VENDOR': d['vendor'], 'ID_TYPE': 'disk'}
+        if r[0] == 'media':
+            props['DEVTYPE'] = 'disk' if r[2] == 'disk' else 'partition'
+            st = dev_get(r) if r[1] else {}
+            if st.get('luks'): props.update(ID_FS_TYPE='crypto_LUKS', ID_FS_UUID=st['luks']['uuid'], ID_FS_LABEL=st['luks']['label'])
+            elif st.get('fs'): props.update(ID_FS_TYPE=st['fs']['type'], ID_FS_UUID=st['fs']['uuid'], ID_FS_LABEL=st['fs']['label'])
+        for k, v in props.items(): print('%s=%s' % (k, v))
+        return
+    die('fake udevadm: unsupported %s' % a, 1)
+
+def cmd_smartctl(a):
+    dev = a[-1]; r = resolve(dev)
+    if r is None or r[0] != 'media' or not r[1]: die('Smartctl open device: %s failed: No medium found' % dev, 2)
+    m = media_meta(r[1]); s = m.get('smart') or {}
+    dtype = a[a.index('-d') + 1] if '-d' in a else 'auto'
+    if dtype.startswith('sat'): die('Read Device Identity failed: scsi error unsupported scsi opcode', 2)   # like the Tandberg dock
+    print('=== START OF INFORMATION SECTION ===\nDevice Model:     RDX %dGB\nUser Capacity:    %d bytes' % (m['capacity'] // 10**9, m['capacity']))
+    if '-H' in a or '-a' in a or '-x' in a:
+        print('SMART Health Status: %s' % ('OK' if s.get('health', 'PASSED') == 'PASSED' else s.get('health')))
+    if '-A' in a or '-a' in a or '-x' in a:
+        print('  9 Power_On_Hours          0x0032   100   100   000    Old_age   Always       -       %d' % s.get('hours', 0))
+        print('193 Load_Cycle_Count        0x0032   100   100   000    Old_age   Always       -       %d' % s.get('loads', 0))
+
+def blk_info(path):
+    r = resolve(path)
+    if r is None: return None
+    info = {'DEVNAME': path, 'SIZE': dev_size(r), 'TYPE': 'disk', 'FSTYPE': '', 'LABEL': '', 'UUID': ''}
+    if r[0] == 'media':
+        if not r[1]: return None if r[2] != 'disk' else info
+        info['TYPE'] = 'disk' if r[2] == 'disk' else 'part'
+        m = media_meta(r[1])
+        if r[2] == 'disk' and m.get('gpt'):
+            info['PTTYPE'] = 'gpt'; info['PTUUID'] = m['gpt']['guid']
+        if r[2] != 'disk':
+            p = m['gpt']['parts'][r[2]]; info['PARTLABEL'] = p['name']
+    st = dev_get(r) if r[0] != 'map' else {}
+    if st.get('luks'): info.update(FSTYPE='crypto_LUKS', UUID=st['luks']['uuid'], LABEL=st['luks']['label'], VERSION='2')
+    elif st.get('fs'): info.update(FSTYPE=st['fs']['type'], UUID=st['fs']['uuid'], LABEL=st['fs']['label'])
+    if r[0] == 'map':
+        info['TYPE'] = 'crypt'
+        z = jload('/tmp/fakezfs.json', {})
+        for p, pm in (z.get('pools') or {}).items():
+            if pm.get('device') == path or os.path.realpath(pm.get('device', '')) == os.path.realpath(path):
+                info.update(FSTYPE='zfs_member', LABEL=p)
+    return info
+
+def cmd_blkid(a):
+    devs = [x for i, x in enumerate(a) if not x.startswith('-') and (i == 0 or a[i - 1] not in ('-s', '-o', '-t', '-c'))]
+    tag = a[a.index('-s') + 1] if '-s' in a else None
+    fmt = a[a.index('-o') + 1] if '-o' in a else 'full'
+    rc = 2
+    for d in devs:
+        i = blk_info(d)
+        if not i or not i.get('FSTYPE') and fmt != 'export': continue
+        keys = {'TYPE': i['FSTYPE'], 'UUID': i['UUID'], 'LABEL': i['LABEL']}
+        if 'PARTLABEL' in i: keys['PARTLABEL'] = i['PARTLABEL']
+        if 'PTTYPE' in i: keys['PTTYPE'] = i['PTTYPE']; keys['PTUUID'] = i['PTUUID']
+        keys = {k: v for k, v in keys.items() if v}
+        if tag: keys = {tag: keys[tag]} if tag in keys else {}
+        if not keys: continue
+        rc = 0
+        if fmt == 'value':
+            for v in keys.values(): print(v)
+        elif fmt == 'export':
+            print('DEVNAME=%s' % d)
+            for k, v in keys.items(): print('%s=%s' % (k, v))
+        else:
+            print('%s: %s' % (d, ' '.join('%s="%s"' % kv for kv in keys.items())))
+    sys.exit(rc)
+
+def cmd_lsblk(a):
+    cols = ['NAME', 'SIZE', 'TYPE', 'FSTYPE', 'LABEL', 'UUID']
+    flags = ''; devs = []; i = 0
+    while i < len(a):
+        x = a[i]
+        if x.startswith('--output='): cols = x.split('=', 1)[1].upper().split(','); i += 1; continue
+        if x.startswith('--'): flags += {'--bytes': 'b', '--nodeps': 'd', '--noheadings': 'n'}.get(x, ''); i += 1; continue
+        if x.startswith('-') and len(x) > 1:
+            flags += x[1:]
+            if x.endswith('o'): cols = a[i + 1].upper().split(','); i += 2; continue
+            i += 1; continue
+        devs.append(x); i += 1
+    nohead = 'n' in flags; nodeps = 'd' in flags; raw_bytes = 'b' in flags
+    rows = []
+    for d in devs:
+        i = blk_info(d)
+        if i is None: die('lsblk: %s: not a block device' % d, 32)
+        rows.append(i)
+        r = resolve(d)
+        if not nodeps and r[0] == 'media' and r[2] == 'disk' and r[1]:
+            m = media_meta(r[1])
+            for p in sorted((m.get('gpt') or {}).get('parts', {})):
+                pi = blk_info(d + '-' + p)
+                if pi: rows.append(pi)
+    if not nohead: print(' '.join(cols))
+    for i in rows:
+        vals = []
+        for c in cols:
+            v = i.get(c, '')
+            if c == 'NAME': v = os.path.basename(i['DEVNAME'])
+            if c == 'SIZE' and not raw_bytes: v = '%dG' % (int(v) // 10**9)
+            if c in ('RM',): v = '1'
+            if c in ('TRAN',): v = 'usb'
+            vals.append(str(v))
+        print(' '.join(vals))
+
+def cmd_shred(a):
+    """shred -v -z -n 1 -- <device>: the fake overwrites a whole fake disk. The header goes first (like the real one, which
+    starts at sector 0), then it counts through the passes; /tmp/fakeshred.secs sets the time per pass (default 0.4 s). Every
+    call is logged to /tmp/fakeshred.log with the real path it was aimed at - the tests check that only the dock was ever hit."""
+    dev = a[-1]; rp = os.path.realpath(dev)
+    with open('/tmp/fakeshred.log', 'a') as f: f.write(rp + '\n')
+    r = resolve(dev)
+    if r is None or r[0] != 'media' or r[2] != 'disk' or not r[1]:
+        die('shred: %s: failed to open for writing: No such device or address' % dev, 1)
+    m = media_meta(r[1])
+    passes = int(a[a.index('-n') + 1]) + (1 if '-z' in a or any(x.startswith('-') and not x.startswith('--') and 'z' in x for x in a[:-1]) else 0)
+    secs = float((open('/tmp/fakeshred.secs').read().strip() if os.path.exists('/tmp/fakeshred.secs') else '0.4') or 0.4)
+    m['gpt'] = None; m['parts'] = {}; m['stale_parts'] = {}; media_save(r[1], m); dock_sync()
+    mib = m['capacity'] // MIB
+    for p in range(1, passes + 1):
+        kind = '(random)' if p == 1 else '(000000)'
+        print('shred: %s: pass %d/%d %s...' % (dev, p, passes, kind), file=sys.stderr, flush=True)
+        for q in (25, 50, 75, 100):
+            time.sleep(secs / 4)
+            print('shred: %s: pass %d/%d %s...%dMiB/%dMiB %d%%' % (dev, p, passes, kind, mib * q // 100, mib, q), file=sys.stderr, flush=True)
+
+def cmd_at(a):
+    script = sys.stdin.read()
+    n = sum(1 for _ in open('/tmp/fakeat.log')) + 1 if os.path.exists('/tmp/fakeat.log') else 1
+    with open('/tmp/fakeat.log', 'a') as f: f.write('%d %s %s\n' % (n, ' '.join(a), script.replace('\n', ' ; ').strip()))
+    print('warning: commands will be executed using /bin/sh\njob %d at %s' % (n, time.strftime('%a %b %d %H:%M:%S %Y')), file=sys.stderr)
+    spec = [x for x in a if not x.startswith('-')]
+    if spec != ['now'] or os.environ.get('FAKEAT_HOLD') == '1' or os.path.exists('/tmp/fakeat.hold'):
+        return                  # a later time ("now + 24 hours"): only queued, see /tmp/fakeat.log
+    if os.environ.get('FAKEAT_SYNC') == '1' or os.path.exists('/tmp/fakeat.sync'):
+        subprocess.run(['/bin/sh', '-c', script], stdin=subprocess.DEVNULL); return
+    subprocess.Popen(['/bin/sh', '-c', script], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+
+# ---------------------------------------------------------------- dispatch
+TOOLS = {'fakedock': cmd_fakedock, 'cryptsetup': cmd_cryptsetup, 'sgdisk': cmd_sgdisk, 'wipefs': cmd_wipefs,
+         'mkfs.exfat': cmd_mkfs_exfat, 'mount': cmd_mount, 'umount': cmd_umount, 'eject': cmd_eject,
+         'udevadm': cmd_udevadm, 'smartctl': cmd_smartctl, 'blkid': cmd_blkid, 'lsblk': cmd_lsblk,
+         'at': cmd_at, 'shred': cmd_shred, 'partprobe': lambda a: None, 'sg_prevent': cmd_sg_prevent}
+if __name__ == '__main__':
+    me = os.path.basename(sys.argv[0])
+    if me == 'fakerdx':
+        me = sys.argv[1]; args = sys.argv[2:]
+    else:
+        args = sys.argv[1:]
+    if me not in TOOLS: die('fakerdx: unknown tool %s' % me, 2)
+    TOOLS[me](args)

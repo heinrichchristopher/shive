@@ -1,0 +1,21 @@
+#!/bin/bash
+# shive-rdx-trigger <add|change> - called by the udev rule of the registered RDX dock.
+# udev kills slow RUN programs and runs them with a minimal environment, so this only decides
+# whether to queue a backup and hands it to "at now" (detached from the udev worker). The run
+# waits for the dock lock and then looks at what is actually in the drive - a removal event just
+# leads to an idle run, which also catches a cartridge inserted while another run was finishing.
+# One insertion can raise several media-change events: jobs within 10 s are merged.
+set -uo pipefail
+exec </dev/null >/dev/null 2>&1
+source "$(dirname "$0")/lib/common.sh"
+VAR=/var/local/shive/rdx
+mkdir -p "$VAR"
+ENABLED=$(sed -n "s/^ENABLED='\\(.*\\)'$/\\1/p" /boot/config/plugins/shive/rdx/rdx.cfg 2>/dev/null)
+[ "$ENABLED" = yes ] || exit 0
+stamp="$VAR/trigger.stamp"
+exec 5>"$VAR/trigger.lock"; flock -w 5 5 || exit 0
+if [ -f "$stamp" ] && [ $(( $(date +%s) - $(stat -c %Y "$stamp") )) -lt 10 ]; then exit 0; fi
+touch "$stamp"
+echo "$(dirname "$0")/shive-rdx-run --wait" | at now >/dev/null 2>&1 \
+  || logger -t shive "[rdx-trigger] could not queue the RDX run (is atd running?)"
+logger -t shive "[rdx-trigger] ${1:-?} event on the RDX dock - backup queued"

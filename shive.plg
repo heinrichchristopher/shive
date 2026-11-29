@@ -59,7 +59,7 @@ CFG
 <!-- ================================================================== -->
 <!-- package download + install                                          -->
 <!-- ================================================================== -->
-<FILE Name="&plgPath;/&pkgName;" Run="upgradepkg --install-new">
+<FILE Name="&plgPath;/&pkgName;" Run="upgradepkg --install-new --reinstall">
 <URL>&pkgURL;/&pkgName;</URL>
 <MD5>&pkgMD5;</MD5>
 </FILE>
@@ -72,6 +72,15 @@ CFG
 set -e
 chmod 0755 &emhttp;/scripts/shive-* &emhttp;/event/*
 mkdir -p /var/local/shive/{state,locks,restore} /var/log/shive
+# RDX: ZFS feature list for cartridge pools, unless this Unraid already ships one (RAM, every boot)
+if [ ! -f /usr/share/zfs/compatibility.d/openzfs-2.1-linux ] &amp;&amp; [ ! -f /etc/zfs/compatibility.d/openzfs-2.1-linux ]; then
+  mkdir -p /etc/zfs/compatibility.d
+  cp &emhttp;/include/zfs-compat/openzfs-2.1-linux /etc/zfs/compatibility.d/
+fi
+# RDX: the udev trigger rule lives in RAM - write it again for the registered dock (if enabled)
+php &emhttp;/include/cli.php rdx-udev-write || true
+# German tab titles: Unraid reads them from the language pack's directory (RAM) - write ours there
+php &emhttp;/include/cli.php titles-sync >/dev/null || true
 # regenerate cron from schedules (idempotent) and run container-resume safety net
 php &emhttp;/include/cli.php cron-write
 &emhttp;/scripts/shive-recover || true
@@ -88,6 +97,13 @@ echo "-----------------------------------------------------------"
 <!-- ================================================================== -->
 <FILE Run="/bin/bash" Method="remove">
 <INLINE>
+# our tab-title file in the language pack (RAM)
+php &emhttp;/include/cli.php titles-remove 2>/dev/null || true
+# RDX: no trigger without the plugin; a running backup is stopped, its finalize closes the cartridge
+rm -f /etc/udev/rules.d/99-shive-rdx.rules; udevadm control --reload-rules 2>/dev/null || true
+pkill -TERM -f "&emhttp;/scripts/shive-rdx-run" 2>/dev/null &amp;&amp; sleep 5
+# an overwrite of a retired cartridge is stopped as well (its record says "incomplete"; start it again after reinstalling)
+pkill -TERM -f "&emhttp;/scripts/shive-rdx-shred worker" 2>/dev/null &amp;&amp; sleep 3
 # stop running jobs gracefully
 pkill -TERM -f "&emhttp;/scripts/shive-run" 2>/dev/null || true
 sleep 2
