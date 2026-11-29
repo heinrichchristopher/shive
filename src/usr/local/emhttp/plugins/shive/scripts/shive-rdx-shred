@@ -1,0 +1,106 @@
+#!/bin/bash
+# shive-rdx-shred - overwrite a retired cartridge completely (shred -v -z -n 1), in the background.
+#   shive-rdx-shred start  --cartridge <id> --confirm <label>
+#   shive-rdx-shred cancel
+#   shive-rdx-shred status
+# Only ever the registered dock, only a retired cartridge (the label is typed again), and only the
+# medium that rdx_shred_target (lib/rdx.sh) approves. While shred writes, a watchdog compares device,
+# capacity, serial and kernel disk sequence number every second; if the medium was changed, shred is
+# killed on the spot. The dock lock is held until the job has ended; the eject button is locked.
+# The cartridge record says how far it got: wipe = running | incomplete | full. Nothing resumes by
+# itself: after an interruption the person starts it again (and confirms the label again).
+set -uo pipefail
+source "$(dirname "$0")/lib/common.sh"
+source "$(dirname "$0")/lib/rdx.sh"
+load_cfg
+# shellcheck disable=SC2034  # read by log() in common.sh
+SCHED="rdx-shred"
+# shellcheck disable=SC2034
+LOG_FILE="$LOG_DIR/rdx-shred.log"
+
+CMD="${1:-}"; shift || true
+CART=""; CONFIRM=""
+while [ $# -gt 0 ]; do case "$1" in
+  --cartridge) CART="$2"; shift 2;; --confirm) CONFIRM="$2"; shift 2;;
+  *) die "unknown option $1";; esac; done
+rdx_load
+RUN="$RDX_VAR/run"; mkdir -p "$RUN"
+SJ="$RUN/shred.json"; SO="$RUN/shred.out"
+
+alive() { local p; p=$(jq -r '.pid // 0' "$SJ" 2>/dev/null) || return 1; [ "${p:-0}" -gt 0 ] 2>/dev/null && [ -d "/proc/$p" ] && grep -aq shive-rdx-shred "/proc/$p/cmdline" 2>/dev/null; }
+set_wipe() { jq -nc --arg id "$CART" --arg w "$1" '{id:$id, wipe:$w}' | $SHIVE_CLI rdx-cart-update >/dev/null 2>&1 || true; }
+
+cmd_start() {
+  [[ "$CART" =~ ^[0-9a-f]{6}$ ]] || die "--cartridge <id> required"
+  local cart label
+  cart=$($SHIVE_CLI rdx-cart-get "$CART") || die "unknown cartridge [$CART]"
+  [ "$(jq -r .state <<<"$cart")" = retired ] || die "only a retired cartridge can be overwritten - retire it first"
+  label=$(jq -r .label <<<"$cart")
+  [ "$CONFIRM" = "$label" ] || die "--confirm must repeat the label ($label) - this overwrites everything on the cartridge"
+  alive && die "an overwrite is already running"
+  rdx_lock_dock
+  rdx_shred_target "$CART"
+  set_wipe running
+  jq -nc --arg c "$CART" --arg l "$label" --arg d "$SH_DEV" --argjson z "$SH_SIZE" --arg s "$SH_SERIAL" --arg q "$SH_SEQ" --argjson t "$(date +%s)" \
+    '{cartridge:$c, label:$l, dev:$d, size:$z, serial:$s, seq:$q, started:$t, passes:2, pid:0}' > "$SJ"
+  rdx_button on "$(rdx_dock_dev)"
+  rdx_audit cart-shred-start cartridge="$CART" label="$label" dev="$SH_DEV"
+  : > "$SO"
+  # the worker inherits fd 6 (the dock lock) and keeps it until it is done
+  setsid "$(readlink -f "$0")" worker --cartridge "$CART" </dev/null >/dev/null 2>&1 &
+  jq -nc --arg c "$CART" '{cartridge:$c, started:true}'
+}
+
+# The background job. Never started directly.
+cmd_worker() {
+  local SH_DEV SH_SIZE SH_SERIAL SH_SEQ label sp rc why="" ABORT=0 CHANGED=0
+  [ -f "$SJ" ] || die "no overwrite job"
+  SH_DEV=$(jq -r .dev "$SJ"); SH_SIZE=$(jq -r .size "$SJ"); SH_SERIAL=$(jq -r .serial "$SJ"); SH_SEQ=$(jq -r .seq "$SJ"); label=$(jq -r .label "$SJ")
+  jq -c --argjson p "$$" '.pid=$p' "$SJ" > "$SJ.new" && mv -f "$SJ.new" "$SJ"
+  trap 'ABORT=1; [ -n "${sp:-}" ] && kill -KILL "$sp" 2>/dev/null' TERM INT
+  log "overwriting $label [$CART] on $SH_DEV ($SH_SIZE bytes)"
+  rdx_shred_same || { CHANGED=1; rc=1; }
+  if [ $CHANGED = 0 ]; then
+    # the only line in this script that writes to the device - SH_DEV was approved a moment ago and is watched below
+    shred -v -z -n 1 -- "$SH_DEV" > "$SO" 2>&1 &
+    sp=$!
+    while kill -0 "$sp" 2>/dev/null; do
+      sleep 1
+      if ! rdx_shred_same; then CHANGED=1; kill -KILL "$sp" 2>/dev/null; break; fi
+    done
+    wait "$sp" 2>/dev/null; rc=$?
+  fi
+  [ $CHANGED = 1 ] && why="the medium in the dock was changed - the overwrite was stopped"
+  [ $ABORT = 1 ] && why="the overwrite was cancelled"
+  if [ $rc = 0 ] && [ $CHANGED = 0 ] && [ $ABORT = 0 ]; then
+    set_wipe full
+    rdx_audit cart-shred cartridge="$CART" result=ok
+    log "overwrite of $label [$CART] finished"
+    notify normal "RDX $label: overwritten completely" "The cartridge was overwritten completely and can be reused or thrown away."
+    rm -f "$SJ"
+    rdx_button off "$(rdx_dock_dev)"
+    eject "$(rdx_dock_dev)" >/dev/null 2>&1 || true
+  else
+    set_wipe incomplete
+    rdx_audit cart-shred cartridge="$CART" result=incomplete why="${why:-error $rc}"
+    log "overwrite of $label [$CART] did not finish: ${why:-shred failed ($rc)}"
+    notify alert "RDX $label: overwriting did not finish" "${why:-shred stopped with an error (code $rc)}"$'\n'"The cartridge stays in the drive. Start the overwrite again or destroy the cartridge."
+    rm -f "$SJ"
+    rdx_button off "$(rdx_dock_dev)"
+  fi
+}
+
+cmd_cancel() {
+  alive || die "no overwrite is running"
+  kill -TERM "$(jq -r .pid "$SJ")" 2>/dev/null || die "cannot stop the overwrite"
+  jq -nc '{cancelled:true}'
+}
+
+cmd_status() {
+  if alive; then jq -c '. + {running:true}' "$SJ"; else echo '{"running":false}'; fi
+}
+
+case "$CMD" in
+  start) cmd_start;; worker) cmd_worker;; cancel) cmd_cancel;; status) cmd_status;;
+  *) die "usage: shive-rdx-shred start --cartridge <id> --confirm <label> | cancel | status";;
+esac

@@ -42,6 +42,20 @@ pipe_send() { # <zfs send args...>  ->  runs the send|receive pipeline into $T_D
   local est; est=$(zfs send -nvP "$@" 2>/dev/null | awk '/^size/{print $2}')
   log "send: zfs send $* -> [$T_TYPE] $T_DS (est. $(numfmt --to=iec "${est:-0}" 2>/dev/null || echo "$est") bytes)"
   [ "$DRY_RUN" = 1 ] && { log "DRY-RUN: zfs send $* | $(recv_cmd)"; return 0; }
+  if [ -n "${SHIVE_PROGRESS:-}" ]; then
+    # Progress for the WebGUI (include/progress.php reads the file): -vP only adds reports on
+    # stderr - one header line per snapshot, the total, then the bytes sent once a second. The
+    # stream and its base are the same as without it. Whatever else zfs send says is passed on.
+    local rc
+    printf '#start\t%s\t%s\t%s\t%s\n' "$(date +%s)" "${est:-0}" "$SRC_DS" "${SHIVE_PROGRESS_STEP:-}" > "$SHIVE_PROGRESS"
+    if [ "$T_TYPE" = local ]; then
+      zfs send -vP "$@" 2>>"$SHIVE_PROGRESS" | $(recv_cmd); rc=$?
+    else
+      zfs send -vP "$@" 2>>"$SHIVE_PROGRESS" | $(t_ssh_cmd) "$(printf '%q ' $(recv_cmd))"; rc=$?
+    fi
+    grep -avE $'^(#|full\t|incremental\t|size\t|[0-9]{2}:[0-9]{2}:[0-9]{2}\t|resume token|\t| )' "$SHIVE_PROGRESS" >&2 || true
+    return $rc
+  fi
   if [ "$T_TYPE" = local ]; then
     zfs send "$@" | $(recv_cmd)
   else
@@ -65,7 +79,7 @@ bm_check() {
 }
 # Recovery commands in messages must say WHERE to run them - on a remote target, typing them on
 # this server does nothing (or the wrong thing).
-on_target() { [ "$T_TYPE" = ssh ] && echo " on $T_HOST" || echo ""; }
+on_target() { [ "$T_TYPE" = ssh ] && echo " on the target $T_HOST" || echo ""; }
 bm_explain() { # <rc from bm_check> <source dataset> <target dataset>
   case "$1" in
     1) die "cannot continue replication of $2 into $3: the last snapshot sent there - the one this schedule's bookmark points to - no longer exists on the target (deleted there - by hand, with another tool, or via the Delete button - Shive's own retention always keeps the newest snapshot). No other snapshot is shared with the source any more, so there is no incremental base left. Nothing was changed. To recover, reset replication for this target$(on_target): move or destroy $3 (check it first: zfs list -t all -r $3); the next run then sends a full copy." ;;
@@ -119,8 +133,9 @@ if t_dataset_exists "$T_DS"; then
       # own, from its own bookmark. A child that appeared since the last send has no bookmark and
       # no target yet -> full send of just that child.
       T_ROOT="$T_DS"
-      for d in $(zfs list -H -r -o name "$SRC_DS"); do
-        T_DS="$T_ROOT${d#$SRC_DS}"
+      mapfile -t tree < <(zfs list -H -r -o name "$SRC_DS")   # one name per line: Unraid share datasets may contain spaces
+      for d in "${tree[@]}"; do
+        T_DS="$T_ROOT${d#"$SRC_DS"}"
         if ! t_dataset_exists "$T_DS"; then
           log "new child $d - full send"; pipe_send $WFLAG "$d@$SNAP" || die "send/receive of $d failed"
         elif zfs list -H -t bookmark -o name "$d#$BM_NAME" >/dev/null 2>&1; then
@@ -146,6 +161,21 @@ else
   pipe_send $RFLAG $WFLAG "$FROM" || die "send/receive failed"
 fi
 
+# RDX takes short-lived snapshots of its own (shive-<cartridge id>-...) while it reads a dataset. A -I
+# stream sent in the meantime carries them along, and on the target nothing would ever remove them
+# (retention only knows this schedule's prefix). They have no use there: remove what arrived.
+if [ "$DRY_RUN" != 1 ]; then
+  rdx_re=$($SHIVE_CLI rdx-ids 2>/dev/null | paste -sd'|' -)
+  if [ -n "$rdx_re" ]; then
+    if [ "$REC" = 1 ]; then depth=(-r); else depth=(-d 1); fi
+    mapfile -t rdx_snaps < <(t_exec zfs list -H -o name -t snapshot "${depth[@]}" "$T_DS" 2>/dev/null \
+                             | grep -E "@shive-($rdx_re)-[0-9]{8}-[0-9]{4}(-[0-9]{2})?\$" || true)
+    for s in "${rdx_snaps[@]}"; do
+      t_exec zfs destroy "$s" </dev/null && log "removed $s from the target - an RDX snapshot the stream carried along"
+    done
+  fi
+fi
+
 # Reconcile the shive:important flag for every snapshot both sides share. Needed because a flag
 # set after a snapshot was replicated is never re-sent by zfs, and a non-recursive send carries no
 # properties at all - so without this a snapshot marked important on the source would still be
@@ -169,16 +199,12 @@ sync_flags() {
   done < <(t_exec zfs list -H -o name,shive:important -t snapshot -d 1 "$tds" 2>/dev/null | (grep "$PREFIX" || true))
 }
 
-# success: refresh the bookmark on every dataset of the tree so the base survives source pruning
+# success: reconcile the flags, then refresh the bookmark on every dataset of the tree so the base
+# survives source pruning
 if [ "$DRY_RUN" != 1 ]; then
-  if [ $REC = 1 ]; then
-    for d in $(zfs list -H -r -o name "$SRC_DS"); do sync_flags "$d" "$T_DS${d#$SRC_DS}"; done
-  else
-    sync_flags "$SRC_DS" "$T_DS"
-  fi
-fi
-if [ "$DRY_RUN" != 1 ]; then
-  for d in $( [ $REC = 1 ] && zfs list -H -r -o name "$SRC_DS" || echo "$SRC_DS" ); do
+  if [ $REC = 1 ]; then mapfile -t tree < <(zfs list -H -r -o name "$SRC_DS"); else tree=("$SRC_DS"); fi
+  for d in "${tree[@]}"; do sync_flags "$d" "$T_DS${d#"$SRC_DS"}"; done
+  for d in "${tree[@]}"; do
     # The old bookmark is the only way back to an incremental once the shared snapshot is pruned.
     # Bookmark names can't be swapped atomically, so at least never drop it for a dataset that
     # has no @$SNAP to bookmark (e.g. a child created after the snapshot was taken).

@@ -5,8 +5,17 @@ Markdown="false"
 ---
 <?php require_once '/usr/local/emhttp/plugins/shive/include/head.php'; ?>
 <div class="shive" id="shive-log">
-  <div id="log-history"></div>
-  <dl><dt>Log file</dt><dd><select id="log-select" style="min-width:24rem"></select> <span class="buttons-spaced"><input type="button" value="View" onclick="Shive.log.view()"> <input type="button" value="Refresh" onclick="Shive.log.init()"></span></dd></dl>
-  <pre id="log-content" class="shive-log"></pre>
+  <div class="shive-section">
+    <div class="shive-section-head"><h3><i class="fa fa-history"></i> <?=shive_t('Last runs')?></h3><a class="shive-ico" title="<?=htmlspecialchars(shive_t('Refresh'), ENT_QUOTES)?>" onclick="Shive.log.init()"><i class="fa fa-refresh"></i></a></div>
+    <div id="log-history" class="shive-tiles wide"></div>
+  </div>
+  <div class="shive-section">
+    <div class="shive-toolbar">
+      <span class="shive-form-l"><i class="fa fa-file-text-o"></i> <?=shive_t('Log file')?></span>
+      <select id="log-select" style="min-width:24rem"></select>
+      <a class="shive-btn" onclick="Shive.log.view()"><i class="fa fa-eye"></i> <?=shive_t('View')?></a>
+    </div>
+    <pre id="log-content" class="shive-log" style="display:none"></pre>
+  </div>
 </div>
 <script>$(function(){ Shive.log.init(); });</script>

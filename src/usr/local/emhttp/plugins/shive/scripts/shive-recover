@@ -49,5 +49,12 @@ done
 ls -1t "$SHIVE_VAR"/state/*.done.json "$SHIVE_VAR"/state/*.recovered.json 2>/dev/null \
   | tail -n +51 | while read -r old; do rm -f "$old"; done
 
+# RDX: clean up after a backup run or cartridge setup that died (does nothing otherwise, and never
+# touches a cartridge somebody opened on purpose); keep the RDX run logs bounded too
+if [ -d "$SHIVE_VAR/rdx" ]; then
+  "$(dirname "$0")/shive-rdx-run" recover >/dev/null 2>&1 || true
+  ls -1t "$LOG_DIR"/rdx/*.log 2>/dev/null | tail -n +$((LOG_KEEP + 1)) | while read -r old; do rm -f "$old"; done
+fi
+
 [ $QUIET = 1 ] || $SHIVE_CLI status-rebuild >/dev/null 2>&1 || true
 exit 0

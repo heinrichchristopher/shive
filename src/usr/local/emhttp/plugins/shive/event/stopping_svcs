@@ -1,5 +1,21 @@
 #!/bin/bash
 # services stopping (docker still up): stop running jobs gracefully; their trap resumes containers
+# RDX: a backup run reads from the pools that are about to go away - stop it; its finalize exports
+# and closes the cartridge, which stays in the drive with an alert.
+# The run is found by the pid it wrote into active.json (not by a pattern on the command line), checked
+# against /proc so a reused pid is never signalled. After it is gone, recover closes the cartridge
+# if the run could not (it keeps a marker for that).
+RDX=/usr/local/emhttp/plugins/shive/scripts/shive-rdx-run
+ACT=/var/local/shive/rdx/run/active.json
+if [ -f "$ACT" ]; then
+  pid=$(sed -n 's/.*"pid":\([0-9]*\).*/\1/p' "$ACT" | head -1)
+  if [ "$pid" -gt 1 ] 2>/dev/null && kill -0 "$pid" 2>/dev/null && grep -q shive-rdx-run "/proc/$pid/cmdline" 2>/dev/null; then
+    kill -TERM "$pid" 2>/dev/null
+    for _ in $(seq 1 60); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+    kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null
+  fi
+  "$RDX" recover >/dev/null 2>&1 || true
+fi
 pkill -TERM -f "/usr/local/emhttp/plugins/shive/scripts/shive-run" 2>/dev/null || exit 0
 for _ in $(seq 1 60); do pgrep -f "shive/scripts/shive-run" >/dev/null || break; sleep 1; done
 pkill -KILL -f "/usr/local/emhttp/plugins/shive/scripts/shive-run" 2>/dev/null || true
