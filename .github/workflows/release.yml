@@ -1,0 +1,133 @@
+# Release: started by hand (Actions -> Release -> Run workflow) with the version to publish.
+# Checks the version, runs lint + the regression suite (ci.yml), builds the package ONCE in the
+# pinned container, sets version + MD5 in shive.plg, tags, creates the GitHub release with the
+# package attached, and only then pushes shive.plg to main - so no Unraid server ever sees a .plg
+# whose package is not there yet. The package is never rebuilt anywhere else: identical sources can
+# give different bytes with another liblzma, so the MD5 belongs to this one file by construction.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version: YYYY.MM.DD (a further release the same day: YYYY.MM.DDa, b, ...)"
+        required: true
+        type: string
+      dry_run:
+        description: "Only test and build, publish nothing (the package is kept as an artifact of this run)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  VERSION: ${{ inputs.version }}
+  DRY_RUN: ${{ inputs.dry_run }}
+  # python:3.12-slim, linux/amd64 manifest (GitHub runners are amd64); same image as README.md "Releasing"
+  BUILD_IMAGE: docker.io/library/python:3.12-slim@sha256:4a68d3169325c47e1bafbb86425220f03fbdff6f079a419e8d39407183288217
+
+jobs:
+  check:
+    name: Check the version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Version, date, changelog, not released yet
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C   # plain byte order for the version comparisons
+          fail() { echo "::error::$*"; exit 1; }
+          [[ "$VERSION" =~ ^[0-9]{4}\.[0-9]{2}\.[0-9]{2}[a-z]?$ ]] || fail "version '$VERSION' is not YYYY.MM.DD or YYYY.MM.DD plus one letter"
+          day="${VERSION:0:10}"
+          date -d "${day//./-}" >/dev/null 2>&1 || fail "$day is not a date"
+          today=$(TZ=Europe/Berlin date +%Y.%m.%d)
+          [[ ! "$day" > "$today" ]] || fail "$VERSION is in the future (today is $today)"
+          current=$(sed -n 's/^<!ENTITY version *"\([^"]*\)">.*/\1/p' shive.plg)
+          [[ "$VERSION" > "$current" ]] || fail "$VERSION is not newer than the current version $current"
+          grep -qx "###$VERSION" shive.plg || fail "shive.plg has no changelog entry '###$VERSION'"
+          if [ "$DRY_RUN" != true ]; then
+            [ "$GITHUB_REF" = refs/heads/main ] || fail "a release is made from main only (this run: $GITHUB_REF) - or tick 'Only test and build'"
+            ! git ls-remote --exit-code --tags origin "refs/tags/$VERSION" >/dev/null || fail "tag $VERSION exists already"
+            ! gh release view "$VERSION" >/dev/null 2>&1 || fail "release $VERSION exists already"
+          fi
+          echo "version $VERSION ok (current $current, today $today, dry run: $DRY_RUN)"
+
+  ci:
+    name: Lint and regression suite
+    needs: check
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    name: Build and publish
+    needs: [check, ci]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the package (pinned container)
+        run: |
+          set -euo pipefail
+          docker run --rm -e VERSION -v "$PWD":/src -w /src "$BUILD_IMAGE" bash -c '
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update -qq && apt-get install -y -qq libxml2-utils >/dev/null
+            bash ./build.sh "$VERSION"'
+          PKG="shive-$VERSION-noarch-1.txz"
+          MD5=$(md5sum "build/$PKG" | cut -d" " -f1)
+          grep -q "<!ENTITY pkgMD5    \"$MD5\">" shive.plg || { echo "::error::shive.plg does not carry the MD5 of the built package"; exit 1; }
+          echo "PKG=$PKG" >> "$GITHUB_ENV"
+          echo "MD5=$MD5" >> "$GITHUB_ENV"
+          echo "### $PKG  md5 \`$MD5\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the package as an artifact of this run
+        uses: actions/upload-artifact@v4
+        with:
+          name: shive-${{ inputs.version }}
+          path: |
+            build/shive-${{ inputs.version }}-noarch-1.txz
+            build/local/shive.plg
+          if-no-files-found: error
+
+      - name: Commit shive.plg, tag, create the release, push main
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # release notes = this version's changelog entry in shive.plg, XML entities decoded
+          awk -v h="###$VERSION" '$0==h{on=1;next} on&&(/^###/||/<\/CHANGES>/){exit} on' shive.plg \
+            | sed -e 's/&lt;/</g' -e 's/&gt;/>/g' -e 's/&amp;/\&/g' > notes.md
+          [ -s notes.md ] || { echo "::error::the changelog entry for $VERSION is empty"; exit 1; }
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+          git add shive.plg
+          git commit -q -m "Release $VERSION"
+          git tag "$VERSION"
+          git push origin "refs/tags/$VERSION"
+          gh release create "$VERSION" "build/$PKG" --verify-tag --title "$VERSION" --notes-file notes.md
+          # only now may Unraid servers see the new version
+          git push origin "HEAD:refs/heads/main" || {
+            echo "::error::main moved during the release - the release $VERSION exists, but shive.plg on main was not updated. Merge tag $VERSION into main by hand."
+            exit 1; }
+
+      - name: Verify the published package against shive.plg on main
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/verify
+          gh release download "$VERSION" -p "$PKG" -D /tmp/verify
+          got=$(md5sum "/tmp/verify/$PKG" | cut -d" " -f1)
+          git fetch -q origin main
+          want=$(git show origin/main:shive.plg | sed -n 's/^<!ENTITY pkgMD5 *"\([^"]*\)">.*/\1/p')
+          ver=$(git show origin/main:shive.plg | sed -n 's/^<!ENTITY version *"\([^"]*\)">.*/\1/p')
+          [ "$ver" = "$VERSION" ] || { echo "::error::shive.plg on main says $ver, not $VERSION"; exit 1; }
+          [ "$got" = "$want" ] || { echo "::error::published package md5 $got != pkgMD5 $want on main"; exit 1; }
+          echo "published package matches shive.plg on main (md5 $got)" | tee -a "$GITHUB_STEP_SUMMARY"

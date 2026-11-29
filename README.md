@@ -107,7 +107,7 @@ cartridge):
 Via Unraid's Plugins page, using the URL above.
 
 For a local test without a GitHub release (`build.sh` needs GNU/Linux tools - `md5sum`, GNU `sed`,
-`xmllint`, `python3`; without them, build in the container described under [Releasing](#releasing)
+`xmllint`, `python3`; without them, build in the container shown under [Releasing](#releasing)
 first, the rest is the same):
 
 ```bash
@@ -526,6 +526,7 @@ Unraid 7.2 or newer (responsive WebGUI structure, ZFS 2.3). Binaries used: `zfs`
 ```
 shive.plg                       installer manifest
 build.sh                        builds the .txz package and patches version/MD5 into shive.plg
+.github/workflows/              ci.yml (lint + regression suite), release.yml (builds and publishes a release)
 src/usr/local/emhttp/plugins/shive/
   Shive*.page                   WebGUI (Settings → Shive; tabs) + ShiveDashboard.page (tile)
   include/config.php            schedules, cron generation, status aggregation
@@ -557,30 +558,39 @@ icons/                          logo sources (colour = README, line-art = source
 
 ## Releasing
 
-The package is built locally, in a pinned Linux container, and the resulting file is uploaded to
-the GitHub release exactly as built. The MD5 in `shive.plg` is computed from that same file, so it
-matches the published package by construction. There is no tag-triggered build;
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains why.
+Releases are built on GitHub by the **Release** workflow (`.github/workflows/release.yml`), never
+on a local machine:
 
-1. Build, from the repository root. The digest pins the container image:
+1. Add the changelog entry for the new version to the `<CHANGES>` block of `shive.plg`
+   (`###<version>` followed by its lines) and merge it into `main`. Leave `version` and `pkgMD5`
+   alone - the workflow sets them; do not commit a `shive.plg` a local test build has patched.
+2. On GitHub: **Actions → Release → Run workflow**, branch `main`, enter the version. Tick
+   **Only test and build** for a dry run: nothing is published, and the package can be downloaded
+   from the run (artifact) to try it on a test box first.
+3. The workflow checks the version (format, not in the future, newer than the current one, a
+   changelog entry, not released yet), runs lint and the regression suite, builds the package once in
+   a pinned container, commits `shive.plg` with the new version and MD5, tags it, creates the
+   GitHub release with the package attached (the changelog entry becomes the release notes) and only
+   then pushes `main` - so no Unraid server sees a new `.plg` before its package exists. At the end it
+   downloads the published package and compares its MD5 with `shive.plg` on `main`.
 
-   ```bash
-   podman run --rm -v "$PWD":/src -w /src \
-     docker.io/library/python:3.12-slim@sha256:950206c37262dd86c55659797f6ee418fee30535072f65a82ed470d985f5cda5 \
-     bash -c 'export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y -qq libxml2-utils >/dev/null && bash ./build.sh <version>'
-   ```
+The package is never rebuilt anywhere else: identical sources can give different bytes with another
+liblzma build, so the MD5 in `shive.plg` belongs to this one file by construction
+([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), "Build, install, release").
 
-   This writes `build/shive-<version>-noarch-1.txz` and sets `version` and `pkgMD5` in `shive.plg`.
-   On Linux with `python3`, `xmllint` and GNU tools, `./build.sh <version>` works directly; the
-   container just keeps the toolchain fixed. After changing the image digest, build twice and
-   compare the MD5s before releasing.
-2. Recommended: install that exact package on a test box with the local variant
-   (`build/local/shive.plg`, see [Installation](#installation)).
-3. Add the changelog entry to `shive.plg`, commit it and push.
-4. `git tag <version> && git push origin <version>`
-5. Create the GitHub release for that tag and attach `build/shive-<version>-noarch-1.txz` - the file
-   from step 1, not a rebuild.
-6. Verify: the MD5 of the downloaded release asset must equal `pkgMD5` in `shive.plg` on `main`.
+**Local test build** (for a test box, see [Installation](#installation)), in the same container
+image as the workflow:
+
+```bash
+podman run --rm -v "$PWD":/src -w /src \
+  docker.io/library/python:3.12-slim@sha256:4a68d3169325c47e1bafbb86425220f03fbdff6f079a419e8d39407183288217 \
+  bash -c 'export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y -qq libxml2-utils >/dev/null && bash ./build.sh <version>'
+git checkout shive.plg     # the build patched version and MD5 into it - not for committing
+```
+
+The digest pins the `linux/amd64` image (GitHub's runners are amd64); on SELinux hosts add
+`--security-opt label=disable`. On Linux with `python3`, `xmllint` and GNU tools, `./build.sh
+<version>` also works directly.
 
 Versions are calendar dates (`YYYY.MM.DD`); further releases on the same day get a letter suffix:
 `YYYY.MM.DDa`, `…b`, `…c`, and so on (Unraid compares plugin versions as strings, so `2026.11.22a`

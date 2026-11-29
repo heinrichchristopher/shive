@@ -416,9 +416,18 @@ cartridge. User guide: [RDX.md](RDX.md).
 
 - `build.sh` assembles the package with Python's `tarfile`/`lzma` (sorted entries, zeroed
   mtime/uid/gid, fixed xz parameters), checks its tools first and patches `version`/`pkgMD5` into
-  `shive.plg`. Releases are built once in the pinned `python:3.12-slim` container and that exact file
-  is attached: identical sources gave different MD5s on different machines (likely liblzma), so the
-  process only relies on "published file = MD5 in shive.plg", never on reproducing it.
+  `shive.plg`. Identical sources gave different MD5s on different machines (likely liblzma), so a
+  package is built exactly once and the MD5 in `shive.plg` is taken from that file - never from a
+  rebuild. A design that built locally and again in CI failed for exactly that reason.
+- Releases are made only by `.github/workflows/release.yml` (started by hand with the version): it
+  checks the version (format, not in the future, newer than the current one, changelog entry, no tag
+  yet), runs `ci.yml` (reusable), builds in the pinned `python:3.12-slim` linux/amd64 image, commits
+  `shive.plg`, tags, creates the release with the package and the changelog entry as notes, and only
+  then pushes `main` (a `.plg` must never point at a package that does not exist yet); finally it
+  compares the downloaded asset's MD5 with `shive.plg` on `main`. A dry run keeps the package as a
+  run artifact and publishes nothing. `shive.plg` on `main` changes its version only through it.
+  The earlier pinned digest was the arm64 manifest of the image (built on an Apple-silicon Mac) and
+  could not run on amd64.
 - The `.plg` installs with `upgradepkg --install-new --reinstall`: `sort -V` ranks `2026.11.26a`
   below `2026.11.26`, so without `--reinstall` a same-day re-release would leave the old code running.
 - `plugin install` refuses the installed file itself ("not re-installing same plugin"); a local test

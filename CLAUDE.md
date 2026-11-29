@@ -47,12 +47,13 @@ cryptsetup, sgdisk, ... - see `test/README.md`). `test/apitest.php GET|POST
 'op=...&k=v' [nocsrf]` drives `include/api.php` directly.
 
 Build: `./build.sh [YYYY.MM.DD[a|b|c…]]` (same-day re-releases get a letter suffix) needs GNU tools
-(`md5sum`, GNU sed, xmllint, python3); releases are built in the pinned `python:3.12-slim@sha256:…`
-container shown in README.md "Releasing".
+(`md5sum`, GNU sed, xmllint, python3); run it in the pinned `python:3.12-slim@sha256:…` container
+shown in README.md "Releasing".
 It builds a deterministic `build/shive-<ver>-noarch-1.txz`, patches `version`/`pkgMD5` into
-`shive.plg`, and writes `build/local/shive.plg` for a `file://` test install. Releases are built
-once locally and that exact file is attached to the GitHub release - never rebuild elsewhere (MD5s
-differ across liblzma builds). A local test `.plg` must be named `shive.plg` or Unraid's
+`shive.plg`, and writes `build/local/shive.plg` for a `file://` test install. A local build is only
+for test boxes - don't commit the `shive.plg` it patched. Releases are made only by the GitHub
+workflow `release.yml` (Actions → Release, version as input), which builds once and attaches that
+exact file - never rebuild a release elsewhere (MD5s differ across liblzma builds). A local test `.plg` must be named `shive.plg` or Unraid's
 `update_cron` won't find the cron file.
 
 ## Architecture
