@@ -517,6 +517,13 @@ zfs snapshot tank/photos@shive-abcdef-05112026-0300
 fakedock insert n2; $RUNR >/dev/null 2>&1
 check "the release is used up: the next mass change brakes"    "[ \"\$(summ .status)\" = brake ]"
 eject $DOCKDEV 2>/dev/null
+A POST "op=rdx_cart_rename&cartridge=$N2&label=photos-two" >/dev/null
+check "renamed in Shive: the label on the cartridge is still the old one" "fakedock insert n2 && [ \"\$(blkid -s LABEL -o value $DOCKDEV-part2)\" = photos-2 ]"
+eject $DOCKDEV 2>/dev/null; fakedock insert n2; $RUNR >/dev/null 2>&1
+check "next insertion writes the new label and renews the header backup" "[ \"\$(blkid -s LABEL -o value $DOCKDEV-part2)\" = photos-two ] && grep -q photos-two $KS/headers/$N2.img && [ \"\$(CLI rdx-model | jq -r --arg c $N2 '.cartridges.cartridges[\$c].header.epoch')\" = \"\$(cryptsetup luksDump $DOCKDEV-part2 | sed -n 's/^Epoch:[[:space:]]*//p')\" ]"
+eject $DOCKDEV 2>/dev/null
+A POST "op=rdx_cart_rename&cartridge=$N2&label=photos-2" >/dev/null
+eject $DOCKDEV 2>/dev/null
 RX put "$(CLI rdx-model | jq -c '{profiles, cartridges:(.cartridges|.shares.photos.brake.change_action="warn")}')" >/dev/null
 mkdir -p /mnt/disk1/Media; for i in $(seq 1 20); do echo "m$i" > "/mnt/disk1/Media/m$i.txt"; done
 RX put "$(CLI rdx-model | jq -c --arg c "$N2" '{profiles, cartridges:(.cartridges|.shares.media={source:{type:"path",path:"/mnt/disk1/Media"},cartridges:[$c]})}')" >/dev/null
@@ -872,6 +879,7 @@ check "split: subdirectories keep the directory's cartridge"   "A POST 'op=rdx_s
 check "join it again"                                          "A POST 'op=rdx_split&share=games&dir=beta&on=0' | jq -e '.ok' && jq -e --arg c $GB '.shares.games.assign.beta==\$c and (.shares.games.split|index(\"beta\"))==null' $RDXCFG/cartridges.json"
 check "confirm an orphan for deletion"                         "A POST \"op=rdx_orphan&cartridge=$W1&share=old&on=1\" | jq -e '.ok' && jq -e --arg c $W1 '.cartridges[\$c].orphans_confirmed==[\"old\"]' $RDXCFG/cartridges.json"
 check "remove a share via the API"                             "A POST 'op=rdx_share_remove&share=extra' | jq -e '.ok' && jq -e '.shares|has(\"extra\")|not' $RDXCFG/cartridges.json"
+check "rename a cartridge via the API (format, duplicate, record only)" "A POST \"op=rdx_cart_rename&cartridge=$W1&label=web-1\" | jq -e '.ok' && A POST \"op=rdx_cart_rename&cartridge=\$W1&label=bad%20name\" | jq -e '.ok==false' && A POST \"op=rdx_cart_rename&cartridge=\$W1&label=web-one\" | jq -e '.ok' && jq -e --arg i \$W1 '.cartridges[\$i].label==\"web-one\"' $RDXCFG/cartridges.json && A POST \"op=rdx_cart_rename&cartridge=\$W1&label=web-1\" | jq -e '.ok' && A POST 'op=rdx_cart_rename&cartridge=zzzzzz&label=x' | jq -e '.ok==false'"
 check "retire via the API"                                     "A POST \"op=rdx_cart_retire&cartridge=$W1&confirm=web-1&wipe=1\" | jq -e '.ok==false' ; A POST 'op=rdx_share_remove&share=webdocs' >/dev/null; A POST \"op=rdx_cart_retire&cartridge=$W1&confirm=web-1&wipe=1\" | jq -e '.ok and .wiped' && [ \"\$(fakedock media w1 | jq -c .gpt)\" = null ]"
 eject $DOCKDEV
 check "the RDX and Keyring pages render"                       "php -r 'ob_start(); include \"$SRC/ShiveRDX.page\"; \$o=ob_get_clean(); exit(str_contains(\$o,\"id=\\\"rdx-carts\\\"\") && str_contains(\$o,\"shive-rdx.js\") ? 0 : 1);' && php -r 'ob_start(); include \"$SRC/ShiveKeyring.page\"; \$o=ob_get_clean(); exit(str_contains(\$o,\"id=\\\"kr-profiles\\\"\") ? 0 : 1);'"

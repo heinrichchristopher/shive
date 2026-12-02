@@ -865,6 +865,16 @@ function rdx_apply_retire(array &$p, array &$c, string $id): array {
   return [];
 }
 
+/* Rename: the label is only a record (a cartridge is recognised by its LUKS UUID and id), so this
+   needs no cartridge in the dock; rdx_validate checks the format and that no other cartridge uses it. */
+function rdx_cart_rename(string $id, string $label): array {
+  if (!rdx_valid_label($label)) return ['label must be 1-47 characters (letters, digits, ._-), starting with a letter or digit'];
+  return rdx_update(function (&$p, &$c) use ($id, $label) {
+    if (!isset($c['cartridges'][$id])) return 'unknown cartridge';
+    $c['cartridges'][$id]['label'] = $label;
+  });
+}
+
 /* ---------------- after a backup run ---------------- */
 /* $r: {id, success:bool, used, free, scrubbed:bool, shares:{key:{files,bytes,snapshot}}, destroyed:[keys]}
    Shares listed under "shares" had a good run: their totals (the brake's reference next time) and

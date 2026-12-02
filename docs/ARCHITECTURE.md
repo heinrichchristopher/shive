@@ -508,3 +508,4 @@ the Unraid test VM.
 | 2026-11-29 | RDX shred | a header-less foreign cartridge of the same capacity could be overwritten → refused if it carries any signature |
 | 2026-11-29 | RDX run | skipped insertions were counted as runs (early scrub); a re-set-up retired cartridge said "data kept" |
 | 2026-11-29 | restore | a dataset restore's state file was never retired (or became a "crashed run") → `*.done.json` on every way out |
+| 2026-12-02 | RDX GUI | header-backup download (form POST, no CSRF header) did not work → `fetch` with the `X-Shive-Csrf` header, errors shown as a message; cartridges can be renamed (`rdx_cart_rename`; the label in the LUKS header follows when the next backup run starts) |

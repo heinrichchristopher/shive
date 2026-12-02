@@ -349,6 +349,7 @@ switch ($op) {
   case 'rdx_eject':
     if (!$post) fail('POST');
     rdx_reply(rdx_script('shive-rdx-run', ['eject']));
+  case 'rdx_cart_rename': if (!$post) fail('POST'); rdx_errs(rdx_cart_rename((string)($in['cartridge'] ?? ''), (string)($in['label'] ?? '')));
   case 'rdx_share_add':    if (!$post) fail('POST'); rdx_errs(rdx_share_add((array)$json('share')));
   case 'rdx_share_edit':   if (!$post) fail('POST'); rdx_errs(rdx_share_edit((string)($in['share'] ?? ''), (array)$json('changes')));
   case 'rdx_share_remove': if (!$post) fail('POST'); rdx_errs(rdx_share_remove((string)($in['share'] ?? '')));

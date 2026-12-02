@@ -141,7 +141,7 @@ var ShiveRDX = (function () {
         var running = M.running && M.running.cartridge === c.id;
         return '<div class="shive-tile' + (running ? ' is-run' : BAD.indexOf(st) >= 0 ? ' is-bad' : (c.warnings.length ? ' is-warn' : '')) + '">' +
           '<div class="shive-tile-head"><span><b>' + esc(c.label) + '</b> <span class="shive-mono shive-hint">#' + esc(c.id) + '</span></span>' +
-          '<span>' + (running ? status('running') : status(st)) + ' ' + menu([[t('Retire…'), 'ShiveRDX.rdx.retire(\'' + esc(c.id) + '\')'], [t('Download header backup'), 'ShiveRDX.cart.header(\'' + esc(c.id) + '\')']]) + '</span></div>' +
+          '<span>' + (running ? status('running') : status(st)) + ' ' + menu([[t('Rename…'), 'ShiveRDX.cart.rename(\'' + esc(c.id) + '\')'], [t('Retire…'), 'ShiveRDX.rdx.retire(\'' + esc(c.id) + '\')'], [t('Download header backup'), 'ShiveRDX.cart.header(\'' + esc(c.id) + '\')']]) + '</span></div>' +
           '<div data-prog-for="rdx:' + esc(c.id) + '"></div>' +
           '<div class="shive-tile-row"><span class="shive-hint">' + esc(t('Last backup')) + '</span><span>' + esc(ago(c.last_success)) + '</span></div>' +
           '<div class="shive-tile-row"><span class="shive-hint">' + esc(t('Fill')) + '</span><span>' + (fp == null ? '–' : '<span class="shive-bar"><span class="is-' + fcls + '" style="width:' + Math.max(1, Math.min(100, fp)) + '%"></span></span> ' + fp + ' %') + '</span></div>' +
@@ -455,10 +455,36 @@ var ShiveRDX = (function () {
   /* ================================================================ Keyring: cartridge keys */
   var cart = {
     header: function (id) {
-      // a download is a normal form POST (with the CSRF token) so the browser saves the file
-      var f = $('<form method="POST" action="/plugins/shive/include/api.php" style="display:none"></form>');
-      f.append($('<input name="op">').val('rdx_header')).append($('<input name="cartridge">').val(id)).append($('<input name="csrf_token">').val(window.SHIVE_CSRF || ''));
-      $('body').append(f); f.submit(); setTimeout(function () { f.remove(); }, 1000);
+      // POST with the token in the X-Shive-Csrf header, like every other call (a plain form POST can
+      // only carry it in the body, where Unraid's own request filter may remove it), then hand the
+      // answer to the browser as a file. An error comes back as JSON and is shown, not downloaded.
+      var tok = window.SHIVE_CSRF || '';
+      fetch('/plugins/shive/include/api.php', {
+        method: 'POST', credentials: 'same-origin',
+        headers: { 'X-Shive-Csrf': tok, 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: 'op=rdx_header&cartridge=' + encodeURIComponent(id) + '&csrf_token=' + encodeURIComponent(tok)
+      }).then(function (r) {
+        if (!r.ok) return r.json().then(function (j) { throw new Error(j && j.error || r.status); }, function () { throw new Error('HTTP ' + r.status); });
+        // only the attachment is the header image: an expired session (login page) or a rejected token
+        // (empty body) also answers 200 and must not be saved as a header backup
+        var m = /filename="([^"]+)"/.exec(r.headers.get('Content-Disposition') || '');
+        if (!m || (r.headers.get('Content-Type') || '').indexOf('application/octet-stream') !== 0) throw new Error(t('No header backup was received - reload the page (the session may have expired) and try again.'));
+        return r.blob().then(function (b) { return { blob: b, name: m[1] }; });
+      }).then(function (f) {
+        var a = document.createElement('a');
+        a.href = URL.createObjectURL(f.blob); a.download = f.name; a.style.display = 'none';
+        document.body.appendChild(a); a.click();
+        setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+      }).catch(function (e) { toast(String(e && e.message || e), false); });
+    },
+    rename: function (id) {
+      var c = cartById(id);
+      swal({ title: t('Rename %s', c.label), text: t('The name changes in Shive now; the label on the cartridge itself follows when its next backup run starts (not at insertion alone). Data and keys stay as they are.'), type: 'input', inputValue: c.label, showCancelButton: true, closeOnConfirm: false, confirmButtonText: t('Rename'), cancelButtonText: t('Cancel') }, function (v) {
+        if (v === false) return;
+        v = String(v).trim();
+        if (v === c.label) { swal.close(); return; }
+        post('rdx_cart_rename', { cartridge: id, label: v }).done(function () { swal.close(); done(t('Renamed')); }).fail(function (x) { swal.showInputError(err(x)); });
+      });
     },
     act: function (action, id) {
       var c = cartById(id), need = { verify: 1, reprofile: 1, keyfile: 1 }[action];
@@ -536,6 +562,7 @@ var ShiveRDX = (function () {
           '<td>' + (c.header_file ? esc(day(c.header.time)) + ' ' + ico('download', t('Download the header backup'), 'ShiveRDX.cart.header(\'' + id + '\')') : '<span class="shive-err">' + esc(t('none')) + '</span>') + '</td>' +
           '<td class="shive-hint">' + c.warnings.map(esc).join('<br>') + '</td>' +
           '<td class="shive-nowrap">' + ico('check-circle', t('Check the passphrase'), 'ShiveRDX.cart.act(\'verify\',\'' + id + '\')') + menu([
+            [t('Rename…'), 'ShiveRDX.cart.rename(\'' + id + '\')'],
             [t('Assign to another profile…'), 'ShiveRDX.cart.act(\'reprofile\',\'' + id + '\')'], [t('New key file (after losing the key store)…'), 'ShiveRDX.cart.act(\'keyfile\',\'' + id + '\')'],
             [t('Renew the header backup'), 'ShiveRDX.cart.act(\'header\',\'' + id + '\')'], c.rotation_pending ? [t('Switch to the rotated passphrase now'), 'ShiveRDX.cart.act(\'rotate\',\'' + id + '\')'] : null]) + '</td></tr>';
       }).join('') : '<tr><td colspan="6" class="shive-hint">' + esc(t('No cartridges yet.')) + '</td></tr>');
