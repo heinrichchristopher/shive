@@ -18,6 +18,13 @@
         support="https://github.com/heinrichchristopher/shive/issues">
 
 <CHANGES>
+###2026.12.02
+- RDX: cartridges can be renamed (cartridge menu, Keyring and RDX tab). The new name is also
+  written to the cartridge's encryption header when its next backup run starts; the header backup
+  is renewed with it.
+- Fix: downloading a header backup did not work in the WebGUI; it now also reports an error (for
+  example an expired session) instead of saving a wrong file.
+
 ###2026.11.29
 - New RDX module: offline backups to encrypted RDX cartridges (LUKS2 + ZFS). Insert a cartridge and
   Shive backs it up and ejects it; on any error it stays in the drive, closed, with an alert.
