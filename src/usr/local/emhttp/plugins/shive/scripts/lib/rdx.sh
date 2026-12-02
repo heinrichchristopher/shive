@@ -188,8 +188,8 @@ rdx_inspect() {
   if [ -e "$dev-part2" ] && cryptsetup isLuks "$dev-part2" 2>/dev/null; then
     uuid=$(cryptsetup luksUUID "$dev-part2"); label=$(blkid -s LABEL -o value "$dev-part2" 2>/dev/null)
     if cart=$($SHIVE_CLI rdx-cart-get "$uuid"); then
-      jq -nc --argjson c "$cap" --arg u "$uuid" --arg s "$smart" --argjson x "$cart" \
-        '{present:true, capacity:$c, content:"registered", luks_uuid:$u, cartridge:$x.id, label:$x.label, state:$x.state, smart:$s}'
+      jq -nc --argjson c "$cap" --arg u "$uuid" --arg s "$smart" --argjson x "$cart" --arg dl "$label" \
+        '{present:true, capacity:$c, content:"registered", luks_uuid:$u, cartridge:$x.id, label:$x.label, disk_label:$dl, state:$x.state, smart:$s}'
     else
       jq -nc --argjson c "$cap" --arg u "$uuid" --arg l "$label" --arg s "$smart" \
         '{present:true, capacity:$c, content:"luks", luks_uuid:$u, label:$l, smart:$s}'

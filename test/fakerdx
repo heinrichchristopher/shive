@@ -290,6 +290,14 @@ def cmd_cryptsetup(a):
                       'slots': {'0': {'hash': sha(key), 'kdf': dict(o['kdf'], pbkdf=o['kdf'].get('pbkdf', 'argon2id'))}}}
         st.pop('fs', None)
         dev_put(r, st); remember(key); return
+    if act == 'config':
+        # cryptsetup config <dev> --label <l>: rewrites the header (a new epoch), no key needed
+        r = need_dev(pos[1]); st = dev_get(r); L = st.get('luks')
+        if not L: die('Device %s is not a valid LUKS device.' % pos[1], 1)
+        fail_injected(r, 'config')
+        if '--label' not in o: die('Option --label is required.', 1)
+        L['label'] = o['--label']; L['epoch'] = L.get('epoch', 1) + 1
+        dev_put(r, st); return
     if act in ('luksAddKey', 'luksKillSlot', 'luksUUID', 'isLuks', 'luksDump', 'luksHeaderBackup',
                'luksHeaderRestore', 'open', 'luksOpen'):
         if act in ('luksUUID', 'isLuks') and os.path.isfile(pos[1]) and open(pos[1], 'rb').read(12) == b'FAKELUKSHDR\n':

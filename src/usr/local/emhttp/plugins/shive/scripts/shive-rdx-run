@@ -559,6 +559,20 @@ cmd_run() {
       msg info "passphrase rotation pending (no rotation window open)"
     fi
   fi
+  # ---- the name was changed in Shive: write it into the LUKS header too (the old label is cosmetic,
+  # so a failure only warns); the header changed, so its backup is renewed
+  if [ "$(jq -r .disk_label <<<"$insp")" != "$LABEL" ]; then
+    if cryptsetup config "$DEV-part2" --label "$LABEL" >/dev/null 2>&1; then
+      msg info "label on the cartridge set to $LABEL"
+      if epoch=$(rdx_header_backup "$DEV-part2" "$CID"); then
+        jq -nc --arg id "$CID" --argjson t "$(date +%s)" --argjson e "${epoch:-0}" '{id:$id, header:{time:$t, epoch:$e}}' | $SHIVE_CLI rdx-cart-update || true
+      else
+        msg warning "the header backup of $LABEL could not be renewed after the label change - renew it in the keyring"
+      fi
+    else
+      msg warning "could not write the new label $LABEL onto the cartridge"
+    fi
+  fi
   # ---- open + import
   active '.phase = "open"'
   [ ! -e "/dev/mapper/$MAP" ] || { msg error "/dev/mapper/$MAP is already open - run 'shive-rdx-run recover' first"; exit 1; }
