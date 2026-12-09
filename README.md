@@ -561,16 +561,19 @@ icons/                          logo sources (colour = README, line-art = source
 Releases are built on GitHub by the **Release** workflow (`.github/workflows/release.yml`), never
 on a local machine:
 
-1. Add the changelog entry for the new version to the `<CHANGES>` block of `shive.plg`
-   (`###<version>` followed by its lines) and merge it into `main`. Leave `version` and `pkgMD5`
-   alone - the workflow sets them; do not commit a `shive.plg` a local test build has patched.
+1. Along the way, every user-visible change adds its line to `CHANGES.next.md` (`- ...`, English,
+   as Unraid users read it under Plugins). That file is the changelog of the next release; merge it
+   into `main` with the changes. Leave `shive.plg` alone - the workflow writes the changelog entry,
+   `version` and `pkgMD5`; do not commit a `shive.plg` a local test build has patched.
 2. On GitHub: **Actions → Release → Run workflow**, branch `main`, enter the version. Tick
    **Only test and build** for a dry run: nothing is published, and the package can be downloaded
    from the run (artifact) to try it on a test box first.
-3. The workflow checks the version (format, not in the future, newer than the current one, a
-   changelog entry, not released yet), runs lint and the regression suite, builds the package once in
-   a pinned container, commits `shive.plg` with the new version and MD5, tags it, creates the
-   GitHub release with the package attached (the changelog entry becomes the release notes) and only
+3. The workflow checks the version (format, not in the future, newer than the current one, notes in
+   `CHANGES.next.md`, not released yet), runs lint and the regression suite, puts the notes as
+   `###<version>` into the `<CHANGES>` block of `shive.plg`, builds the package once in a pinned
+   container, commits `shive.plg` with the new changelog entry, version and MD5 together with the
+   emptied `CHANGES.next.md`, tags it, creates the GitHub release with the package attached (the
+   notes become the release notes) and only
    then pushes `main` - so no Unraid server sees a new `.plg` before its package exists. At the end it
    downloads the published package and compares its MD5 with `shive.plg` on `main`.
 

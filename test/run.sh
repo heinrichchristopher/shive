@@ -630,6 +630,15 @@ PHP
 check "assets: ?v= is a content hash - follows the content, not the mtime"  "asset_check"
 check "no tab-title or asset URL depends on file mtimes (the package zeroes them)" "! grep -n 'filemtime' $SRC/include/head.php $SRC/Shive*.page"
 
+sec "release changelog: CHANGES.next.md into shive.plg (.github/changes-next.sh)"
+CN=$(mktemp -d); mkdir -p "$CN/.github"; cp "$REPO/shive.plg" "$REPO/CHANGES.next.md" "$CN/"; cp "$REPO/.github/changes-next.sh" "$CN/.github/"
+printf '<!-- a comment line -->\n\n- Fix: A & B <b> > c\n\n' > "$CN/CHANGES.next.md"
+check "notes: comment and blank lines left out"            "[ \"\$($CN/.github/changes-next.sh notes)\" = '- Fix: A & B <b> > c' ]"
+check "insert: ###version right after <CHANGES>, XML-escaped, still well-formed" "$CN/.github/changes-next.sh insert 2099.01.01 && [ \"\$(grep -A2 -x '<CHANGES>' $CN/shive.plg | tr '\n' '|')\" = '<CHANGES>|###2099.01.01|- Fix: A &amp; B &lt;b&gt; &gt; c|' ] && python3 -I -c \"import sys, xml.dom.minidom as m; m.parse(sys.argv[1])\" $CN/shive.plg"
+check "insert refuses an entry that exists already"         "! $CN/.github/changes-next.sh insert 2099.01.01"
+check "reset keeps the comments, then there are no notes"   "$CN/.github/changes-next.sh reset && [ \"\$(cat $CN/CHANGES.next.md)\" = '<!-- a comment line -->' ] && ! $CN/.github/changes-next.sh notes"
+rm -rf "$CN"
+
 # ---------------------------------------------------------------- RDX module
 # shellcheck source=test/rdx.sh
 source "$HERE/rdx.sh"

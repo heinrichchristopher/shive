@@ -25,6 +25,7 @@ jobs:
           shellcheck -S warning -x src/usr/local/emhttp/plugins/shive/scripts/shive-* \
                                  src/usr/local/emhttp/plugins/shive/scripts/lib/*.sh \
                                  src/usr/local/emhttp/plugins/shive/event/*
+          shellcheck -S warning .github/changes-next.sh
       - name: JavaScript syntax
         run: for f in src/usr/local/emhttp/plugins/shive/js/*.js; do node -e "new Function(require('fs').readFileSync('$f','utf8'))"; done
       - name: .plg is well-formed XML

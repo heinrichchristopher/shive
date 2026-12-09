@@ -430,9 +430,11 @@ cartridge. User guide: [RDX.md](RDX.md).
   package is built exactly once and the MD5 in `shive.plg` is taken from that file - never from a
   rebuild. A design that built locally and again in CI failed for exactly that reason.
 - Releases are made only by `.github/workflows/release.yml` (started by hand with the version): it
-  checks the version (format, not in the future, newer than the current one, changelog entry, no tag
-  yet), runs `ci.yml` (reusable), builds in the pinned `python:3.12-slim` linux/amd64 image, commits
-  `shive.plg`, tags, creates the release with the package and the changelog entry as notes, and only
+  checks the version (format, not in the future, newer than the current one, notes in
+  `CHANGES.next.md`, no tag yet), runs `ci.yml` (reusable), moves the notes into `shive.plg` as
+  `###<version>` (`.github/changes-next.sh`: XML-escaped, refuses an entry that exists), builds in
+  the pinned `python:3.12-slim` linux/amd64 image, commits `shive.plg` with the emptied
+  `CHANGES.next.md`, tags, creates the release with the package and the same notes, and only
   then pushes `main` (a `.plg` must never point at a package that does not exist yet); finally it
   compares the downloaded asset's MD5 with `shive.plg` on `main`. A dry run keeps the package as a
   run artifact and publishes nothing. `shive.plg` on `main` changes its version only through it.

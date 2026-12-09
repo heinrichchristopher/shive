@@ -53,8 +53,11 @@ It builds a deterministic `build/shive-<ver>-noarch-1.txz`, patches `version`/`p
 `shive.plg`, and writes `build/local/shive.plg` for a `file://` test install. A local build is only
 for test boxes - don't commit the `shive.plg` it patched. Releases are made only by the GitHub
 workflow `release.yml` (Actions → Release, version as input), which builds once and attaches that
-exact file - never rebuild a release elsewhere (MD5s differ across liblzma builds). A local test `.plg` must be named `shive.plg` or Unraid's
-`update_cron` won't find the cron file.
+exact file - never rebuild a release elsewhere (MD5s differ across liblzma builds). A local test
+`.plg` must be named `shive.plg` or Unraid's `update_cron` won't find the cron file.
+Changelog: a user-visible change adds its line to `CHANGES.next.md` in the same commit (English, as
+users read it under Plugins); the release workflow moves those lines into `shive.plg` - never edit
+its `<CHANGES>` block by hand.
 
 ## Architecture
 

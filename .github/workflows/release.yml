@@ -1,7 +1,8 @@
 # Release: started by hand (Actions -> Release -> Run workflow) with the version to publish.
 # Checks the version, runs lint + the regression suite (ci.yml), builds the package ONCE in the
-# pinned container, sets version + MD5 in shive.plg, tags, creates the GitHub release with the
-# package attached, and only then pushes shive.plg to main - so no Unraid server ever sees a .plg
+# pinned container, moves the notes of CHANGES.next.md into shive.plg's changelog and sets version +
+# MD5 there, tags, creates the GitHub release with the package attached (the same notes as release
+# notes), and only then pushes shive.plg to main - so no Unraid server ever sees a .plg
 # whose package is not there yet. The package is never rebuilt anywhere else: identical sources can
 # give different bytes with another liblzma, so the MD5 belongs to this one file by construction.
 name: Release
@@ -51,7 +52,8 @@ jobs:
           [[ ! "$day" > "$today" ]] || fail "$VERSION is in the future (today is $today)"
           current=$(sed -n 's/^<!ENTITY version *"\([^"]*\)">.*/\1/p' shive.plg)
           [[ "$VERSION" > "$current" ]] || fail "$VERSION is not newer than the current version $current"
-          grep -qx "###$VERSION" shive.plg || fail "shive.plg has no changelog entry '###$VERSION'"
+          .github/changes-next.sh notes >/dev/null || fail "CHANGES.next.md holds no notes - write the changelog of $VERSION there"
+          ! grep -qx "###$VERSION" shive.plg || fail "shive.plg has a changelog entry ###$VERSION already"
           if [ "$DRY_RUN" != true ]; then
             [ "$GITHUB_REF" = refs/heads/main ] || fail "a release is made from main only (this run: $GITHUB_REF) - or tick 'Only test and build'"
             ! git ls-remote --exit-code --tags origin "refs/tags/$VERSION" >/dev/null || fail "tag $VERSION exists already"
@@ -70,6 +72,13 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Changelog - the notes of CHANGES.next.md into shive.plg
+        run: |
+          set -euo pipefail
+          .github/changes-next.sh notes > "$RUNNER_TEMP/notes.md"
+          .github/changes-next.sh insert "$VERSION"
+          { echo "#### Changelog $VERSION"; cat "$RUNNER_TEMP/notes.md"; } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Build the package (pinned container)
         run: |
@@ -94,23 +103,20 @@ jobs:
             build/local/shive.plg
           if-no-files-found: error
 
-      - name: Commit shive.plg, tag, create the release, push main
+      - name: Commit shive.plg + CHANGES.next.md, tag, create the release, push main
         if: ${{ !inputs.dry_run }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # release notes = this version's changelog entry in shive.plg, XML entities decoded
-          awk -v h="###$VERSION" '$0==h{on=1;next} on&&(/^###/||/<\/CHANGES>/){exit} on' shive.plg \
-            | sed -e 's/&lt;/</g' -e 's/&gt;/>/g' -e 's/&amp;/\&/g' > notes.md
-          [ -s notes.md ] || { echo "::error::the changelog entry for $VERSION is empty"; exit 1; }
+          .github/changes-next.sh reset   # its notes are in shive.plg now
           git config user.name "github-actions[bot]"
           git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
-          git add shive.plg
+          git add shive.plg CHANGES.next.md
           git commit -q -m "Release $VERSION"
           git tag "$VERSION"
           git push origin "refs/tags/$VERSION"
-          gh release create "$VERSION" "build/$PKG" --verify-tag --title "$VERSION" --notes-file notes.md
+          gh release create "$VERSION" "build/$PKG" --verify-tag --title "$VERSION" --notes-file "$RUNNER_TEMP/notes.md"
           # only now may Unraid servers see the new version
           git push origin "HEAD:refs/heads/main" || {
             echo "::error::main moved during the release - the release $VERSION exists, but shive.plg on main was not updated. Merge tag $VERSION into main by hand."
