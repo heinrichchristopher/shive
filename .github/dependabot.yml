@@ -1,0 +1,14 @@
+# The workflows pin their actions to commit hashes (the version as a comment), so nothing moves on
+# its own: Dependabot proposes a new hash + comment once a month as a PR against test.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    target-branch: test
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: "CI"
