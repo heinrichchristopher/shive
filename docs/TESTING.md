@@ -226,7 +226,16 @@ virtual cartridges (qcow2 attached as USB disks), pools `tank` and `vault` (key 
   it (`incomplete`); an ext4/GPT medium of the same capacity was refused.
 - **GUI** (headless Chromium, de_DE): progress bars, retire and overwrite dialogs, keyring messages,
   History & Logs with the RDX logs; folder names with quotes and HTML open as plain folders; no
-  JavaScript errors on any tab. The README screenshots come from this environment.
+  JavaScript errors on any tab.
+
+### README screenshots (Unraid 7.4.1 VM, 2026-12-09)
+
+`docs/images/{en,de}/` come from the real WebUI (headless Firefox, 1400 px, en-US and de_DE) on
+release 2026.12.02 with the JS/CSS of the progress-bar change. Demo data rebuilt as on 2026-11-29:
+pools `tank` and `vault` (encrypted, key store) as image files, the three schedules with
+`backup-nas` (the VM itself over SSH) as remote target, cartridges `offsite-1` / `offsite-2` as
+qcow2 USB disks with one shared serial (the "dock"), the running backup throttled with
+`--bwlimit`. The virtual dock cannot eject ("eject failed" in the run record; not shown in the GUI).
 
 ### Still open
 

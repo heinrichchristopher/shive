@@ -72,7 +72,7 @@ fills that gap, with three things it particularly cares about:
 
 ## Screenshots
 
-Taken from a test server with demo data (Unraid 7.4, English language; with Unraid's German
+Taken from a test server with demo data (Unraid 7.4.1, English language; with Unraid's German
 language pack everything is German - see [README.de.md](README.de.md#bildschirmfotos)).
 
 **Schedules** - one card per schedule: when it runs, what it snapshots, where it copies to.

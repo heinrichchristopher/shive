@@ -74,7 +74,7 @@ und Replikation. Shive schließt diese Lücke und legt besonderen Wert auf drei 
 
 ## Bildschirmfotos
 
-Aufgenommen auf einem Testserver mit Demodaten (Unraid 7.4 mit deutschem Sprachpaket).
+Aufgenommen auf einem Testserver mit Demodaten (Unraid 7.4.1 mit deutschem Sprachpaket).
 
 **Zeitpläne** – eine Karte je Zeitplan: wann er läuft, was er sichert, wohin er kopiert.
 
