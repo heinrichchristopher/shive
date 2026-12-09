@@ -2,13 +2,13 @@
 <!DOCTYPE PLUGIN [
 <!ENTITY name      "shive">
 <!ENTITY author    "heinrichchristopher">
-<!ENTITY version   "2026.12.02">
+<!ENTITY version   "2026.12.09">
 <!ENTITY launch    "Settings/Shive">
 <!ENTITY gitURL    "https://raw.githubusercontent.com/heinrichchristopher/shive/main">
 <!ENTITY pluginURL "&gitURL;/shive.plg">
 <!ENTITY pkgURL    "https://github.com/heinrichchristopher/shive/releases/download/&version;">
 <!ENTITY pkgName   "shive-&version;-noarch-1.txz">
-<!ENTITY pkgMD5    "e1ab93260c3292f458b97a9ccc10a911">
+<!ENTITY pkgMD5    "64828e3e556574b1c8e60f6232b137af">
 <!ENTITY plgPath   "/boot/config/plugins/&name;">
 <!ENTITY emhttp    "/usr/local/emhttp/plugins/&name;">
 ]>
@@ -18,6 +18,14 @@
         support="https://github.com/heinrichchristopher/shive/issues">
 
 <CHANGES>
+###2026.12.09
+- Fix: while a job ran, another plugin's dashboard tile could empty Shive's progress bars (and
+  Shive could empty its bars), so the tile jumped every few seconds. Shive's bars are now its own.
+- Dashboard tile: long names and progress lines wrap instead of widening the whole dashboard
+  column; the rows look like those of Unraid's own tiles.
+- Schedules, History and RDX tabs: long names, badges and dataset tags no longer stick out of
+  their cards.
+
 ###2026.12.02
 - RDX: cartridges can be renamed (cartridge menu, Keyring and RDX tab). The new name is also
   written to the cartridge's encryption header when its next backup run starts; the header backup
