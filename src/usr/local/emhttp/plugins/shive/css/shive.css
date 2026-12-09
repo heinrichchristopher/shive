@@ -180,6 +180,9 @@ body.shive-noselect,body.shive-noselect *{user-select:none!important;-webkit-use
 .shive .shive-tiles.wide{grid-template-columns:repeat(auto-fill,minmax(24rem,1fr))}
 .shive .shive-tile-row>span:first-child{white-space:nowrap}
 .shive .shive-tile-row>span:last-child{min-width:0;overflow-wrap:anywhere}
+/* a long name (schedule, cartridge) or dataset wraps inside, nothing sticks out of a tile */
+.shive .shive-tile{min-width:0}.shive .shive-tile-head>span:first-child{min-width:0;overflow-wrap:anywhere}.shive .shive-tile-head>span:last-child{flex:none}
+.shive .shive-tile-row .shive-tag{white-space:normal;overflow-wrap:anywhere}
 .shive .shive-form-sec{grid-column:1/-1;margin:.6rem 0 0;padding-bottom:.2rem;border-bottom:1px solid var(--sh-line);font-size:.95em;opacity:.85}
 .shive .shive-form-sec:first-child{margin-top:0}
 .shive .shive-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem .75rem;margin-bottom:.6rem}
@@ -206,4 +209,6 @@ body.shive-noselect,body.shive-noselect *{user-select:none!important;-webkit-use
 .shive .shive-prog-bar>span{display:block;height:100%;border-radius:999px;background:var(--sh-info);transition:width .9s ease}
 .shive .shive-prog-bar.is-ind>span{width:30%;animation:shive-prog-ind 1.6s ease-in-out infinite}
 @keyframes shive-prog-ind{0%{margin-left:-30%}100%{margin-left:100%}}
-.shive .shive-prog-text{margin-top:.2rem;font-size:.85em;opacity:.8}
+.shive .shive-prog-text{margin-top:.2rem;font-size:.85em;opacity:.8;white-space:normal}
+/* the bar's text wraps between its parts only ("1,5 MB/s" broke after the slash); a name may wrap inside */
+.shive .shive-prog-text>span{white-space:nowrap}.shive .shive-prog-text>span.is-name{white-space:normal;overflow-wrap:anywhere}

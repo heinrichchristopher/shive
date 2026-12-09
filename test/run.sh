@@ -609,6 +609,9 @@ RENAMED=$(A GET "op=schedules" | jq -c --arg id "$ID" '.schedules[]|select(.id==
 A POST "op=schedule_save&schedule=$RENAMED" > /tmp/rename.json 2>&1
 check "rename via a normal save keeps the id"             "jq -e '.ok and .schedule.id==\"$ID\" and (.schedule.name|test(\"Umbenannt\"))' /tmp/rename.json"
 check "delete by id removes file and status"              "A POST 'op=schedule_delete&id=$ID2' | jq -e .ok && [ ! -f /boot/config/plugins/shive/schedules/$ID2.json ]"
+# the dashboard is shared: with the attribute data-prog-for, Shive's fill() emptied Costrel's bars
+# every 15 s, and a plugin filling it as broadly would empty ours (2026-12-09)
+check "progress bars carry Shive's own attribute, none fills data-prog-for" "! grep -rnE 'data-prog-for=|\\[data-prog-for\\]' $SRC/js/ && [ \$(grep -rho 'data-shive-prog=' $SRC/js/ | wc -l) -ge 6 ] && grep -q \"\\\$('\\[data-shive-prog\\]')\" $SRC/js/shive.js"
 check "dashboard tile renders"                            "php -r '\$mytiles=[]; ob_start(); include \"$SRC/ShiveDashboard.page\"; \$o=ob_get_clean(); exit(isset(\$mytiles[\"shive\"][\"column2\"]) && str_contains(\$o,\"shive-tile.js\") ? 0 : 1);'"
 
 sec "web GUI assets: the package zeroes every mtime"

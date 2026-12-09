@@ -192,7 +192,12 @@ Read-only, from what running jobs leave in tmpfs:
   percentage is measured against the dry run. Scrub from `zpool status`; overwrite from `shred -v`
   (two passes turned into one percentage).
 - Rate and time left = done / elapsed of the step. The GUI (`Shive.prog`) fills every
-  `[data-prog-for]` container, polling every 3 s while jobs run and every 15 s otherwise.
+  `[data-shive-prog="sched:<id>"|"rdx:<cartridge>"]` container, polling every 3 s while jobs run
+  and every 15 s otherwise. **Our own attribute**: the dashboard is shared with other plugins and
+  `fill()` empties a container without a job of its own; with the shared `data-prog-for` Shive
+  emptied Costrel's bars every 15 s (and a plugin filling that as broadly would empty ours). The
+  bar's text is one `<span>` per part, joined by ` · `; the parts are `nowrap`, a name (`.is-name`:
+  dataset, share, cartridge) may break inside.
 
 ### Notifications
 
@@ -384,6 +389,11 @@ cartridge. User guide: [RDX.md](RDX.md).
   Unraid, so state modifiers are always `is-ok/is-warn/is-err/…` (a test rejects bare ones);
   `select` is `width:100%`; `.content` clips absolutely positioned elements (the "…" menu is
   `position:fixed` and closes on scroll); `--background-color`/`--text-color` exist in all themes.
+  The **dashboard cell** (`td` of a tile) is `white-space:nowrap`: a long line there widens the whole
+  dashboard column (and pushes the neighbour column off screen), so `#shive-tile-body` sets
+  `white-space:normal` and its lines wrap between their parts; a long name wraps inside, in the tile
+  and in the tabs' tiles (head, dataset tags). The tile's rows look like Unraid's own tiles (Array,
+  Shares): 25px rows without rules between them, a group heading ("RDX") like their column headings.
 - The settings tab is called "Options": Unraid's language packs translate titles they know
   ("Settings"), which would leave it the only German tab title among English ones.
 
@@ -509,3 +519,4 @@ the Unraid test VM.
 | 2026-11-29 | RDX run | skipped insertions were counted as runs (early scrub); a re-set-up retired cartridge said "data kept" |
 | 2026-11-29 | restore | a dataset restore's state file was never retired (or became a "crashed run") → `*.done.json` on every way out |
 | 2026-12-02 | RDX GUI | header-backup download (form POST, no CSRF header) did not work → `fetch` with the `X-Shive-Csrf` header, errors shown as a message; cartridges can be renamed (`rdx_cart_rename`; the label in the LUKS header follows when the next backup run starts) |
+| 2026-12-09 | GUI | found through Costrel (owner's screen recording, Costrel's tile jumped every 15 s): `Shive.prog.fill()` filled every `[data-prog-for]` on the page, and Costrel used the same attribute → Shive emptied Costrel's bars until Costrel's next poll; in the VM's dashboard a foreign 15-s fill also took Shive's bar away for ~1.5 s each time (rAF trace) → own attribute `data-shive-prog`. Also: Unraid's dashboard cell is `nowrap`, a long name or progress line widened the column (866 px instead of 680 at 1400 px, the left column pushed off screen), and a long name stuck out of the tabs' tiles → lines wrap between their parts, names inside; checked at 900/1400 px |

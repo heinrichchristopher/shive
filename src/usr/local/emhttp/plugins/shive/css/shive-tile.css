@@ -1,11 +1,22 @@
 .shive-tile-logo{width:32px;height:32px;vertical-align:middle}
 .Theme--black .shive-tile-logo,.Theme--gray .shive-tile-logo{filter:invert(1)}
 .shive-health-ok{color:var(--green-500,#5cb85c)}.shive-health-warning{color:var(--orange-500,#f0ad4e)}.shive-health-error{color:var(--red-500,#d9534f)}
-#shive-tile-body .shive-row{display:flex;justify-content:space-between;gap:.5rem;padding:.15rem 0;border-bottom:1px dotted var(--gray-300,#ccc)}
-#shive-tile-body .shive-row:last-child{border:0}#shive-tile-body .shive-meta{opacity:.75;font-size:.9em}
+/* rows as in Unraid's own tiles (Array, Shares): 13px text, 3px above and below (25px), no rule between
+   them; a group heading like their column headings (11px, upper case, 1px spacing) */
+#shive-tile-body .shive-row{display:flex;justify-content:space-between;gap:.5rem;padding:3px 0}
+#shive-tile-body .shive-meta{opacity:.75;font-size:.9em}
+#shive-tile-body .shive-row.shive-group{padding:10px 0 3px;font-size:11px;text-transform:uppercase;letter-spacing:1px}
+#shive-tile-body .shive-group .shive-meta{text-transform:none;letter-spacing:normal}
 #shive-tile-body .shive-prog{padding:.1rem 0 .3rem 1.3rem}
 #shive-tile-body .shive-prog-bar{height:.35rem;border-radius:999px;background:var(--gray-300,rgba(128,128,128,.25));overflow:hidden}
 #shive-tile-body .shive-prog-bar>span{display:block;height:100%;border-radius:999px;background:var(--blue-500,#2f80ed);transition:width .9s ease}
 #shive-tile-body .shive-prog-bar.is-ind>span{width:30%;animation:shive-tile-ind 1.6s ease-in-out infinite}
 @keyframes shive-tile-ind{0%{margin-left:-30%}100%{margin-left:100%}}
-#shive-tile-body .shive-prog-text{font-size:.82em;opacity:.75;margin-top:.1rem}
+/* Unraid's dashboard cell is white-space:nowrap: a long line pushed the whole dashboard column wider.
+   Every line here wraps, between its parts (each one piece, "1,5 MB/s" stays whole); a name
+   (schedule, cartridge, dataset: .is-name) may also wrap inside, a long one would stick out */
+#shive-tile-body{white-space:normal}
+#shive-tile-body .shive-row>span:first-child{display:flex;align-items:baseline;gap:.3em;min-width:0;overflow-wrap:anywhere}#shive-tile-body .shive-row>span:first-child>a{min-width:0}#shive-tile-body .shive-row>.shive-meta{text-align:right}
+#shive-tile-body .shive-prog-text{font-size:.82em;opacity:.75;margin-top:.1rem;white-space:normal}
+#shive-tile-body .shive-prog-text>span,#shive-tile-body .shive-meta>span{white-space:nowrap}
+#shive-tile-body .shive-prog-text>span.is-name,#shive-tile-body .shive-meta>span.is-name{white-space:normal;overflow-wrap:anywhere}

@@ -142,7 +142,7 @@ var ShiveRDX = (function () {
         return '<div class="shive-tile' + (running ? ' is-run' : BAD.indexOf(st) >= 0 ? ' is-bad' : (c.warnings.length ? ' is-warn' : '')) + '">' +
           '<div class="shive-tile-head"><span><b>' + esc(c.label) + '</b> <span class="shive-mono shive-hint">#' + esc(c.id) + '</span></span>' +
           '<span>' + (running ? status('running') : status(st)) + ' ' + menu([[t('Rename…'), 'ShiveRDX.cart.rename(\'' + esc(c.id) + '\')'], [t('Retire…'), 'ShiveRDX.rdx.retire(\'' + esc(c.id) + '\')'], [t('Download header backup'), 'ShiveRDX.cart.header(\'' + esc(c.id) + '\')']]) + '</span></div>' +
-          '<div data-prog-for="rdx:' + esc(c.id) + '"></div>' +
+          '<div data-shive-prog="rdx:' + esc(c.id) + '"></div>' +
           '<div class="shive-tile-row"><span class="shive-hint">' + esc(t('Last backup')) + '</span><span>' + esc(ago(c.last_success)) + '</span></div>' +
           '<div class="shive-tile-row"><span class="shive-hint">' + esc(t('Fill')) + '</span><span>' + (fp == null ? '–' : '<span class="shive-bar"><span class="is-' + fcls + '" style="width:' + Math.max(1, Math.min(100, fp)) + '%"></span></span> ' + fp + ' %') + '</span></div>' +
           '<div class="shive-tile-row"><span class="shive-hint">' + esc(t('Profile')) + '</span><span>' + esc(c.profile_name) + '</span></div>' +
@@ -177,7 +177,7 @@ var ShiveRDX = (function () {
           if (w === 'running') act = btn(t('Cancel'), 'ShiveRDX.rdx.shredCancel()', 'times');
           else if (w !== 'full') act = btn(w === 'incomplete' ? t('Overwrite again…') : t('Overwrite completely…'), 'ShiveRDX.rdx.shredForm(\'' + esc(c.id) + '\')', 'eraser');
           return '<tr><td><b>' + esc(c.label) + '</b> <span class="shive-mono shive-hint">#' + esc(c.id) + '</span></td><td class="shive-hint">' + esc(t('retired %s', ago(c.retired))) + '</td>' +
-            '<td>' + (w === 'running' ? '<div data-prog-for="rdx:' + esc(c.id) + '"></div>' : '<span class="' + (w === 'incomplete' ? 'shive-warn' : '') + '">' + esc(t(WIPE[w] || WIPE[''])) + '</span>') + '</td><td class="shive-nowrap">' + act + '</td></tr>';
+            '<td>' + (w === 'running' ? '<div data-shive-prog="rdx:' + esc(c.id) + '"></div>' : '<span class="' + (w === 'incomplete' ? 'shive-warn' : '') + '">' + esc(t(WIPE[w] || WIPE[''])) + '</span>') + '</td><td class="shive-nowrap">' + act + '</td></tr>';
         }).join('') + '</tbody></table></div>' : '');
       Shive.prog.fill();
     },

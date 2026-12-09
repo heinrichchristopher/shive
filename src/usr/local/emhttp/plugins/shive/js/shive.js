@@ -45,9 +45,12 @@ var Shive = (function () {
   }
 
   /* ---- progress of running jobs (include/progress.php, api op "progress"). Any element with
-     data-prog-for="sched:<schedule id>" or "rdx:<cartridge id>" is filled with the bars of the
+     data-shive-prog="sched:<schedule id>" or "rdx:<cartridge id>" is filled with the bars of the
      matching jobs on every poll: every 3 s while something runs, every 15 s otherwise. When jobs
-     start or end, the subscribers (the tabs, the dashboard tile) reload themselves. */
+     start or end, the subscribers (the tabs, the dashboard tile) reload themselves.
+     Our own attribute: the dashboard is shared with other plugins. Until 2026.12.09 this was
+     data-prog-for, which Costrel used too - fill() emptied Costrel's bars every 15 s, and a plugin
+     filling that attribute as broadly would have emptied ours. */
   function dur(s) {
     s = Math.max(0, Math.round(s));
     if (s < 60) return t('%d s', s);
@@ -63,16 +66,18 @@ var Shive = (function () {
   }
   function progHtml(j) {
     var rdxShare = j.kind === 'rdx' && /^(sync|check) /.test(j.phase);   // the phase already names the share
-    var parts = [j.kind === 'rdx' ? rdxPhase(j.phase) : phaseLabel(j.phase)];
-    if (j.item && !rdxShare) parts.push(j.item);
-    if (j.step && j.step[1] > 1) parts.push(t('%d of %d', j.step[0], j.step[1]));
-    if (j.pct != null) parts.push(Math.floor(j.pct) + ' %');
-    if (j.done != null && j.total) parts.push(bytes(j.done) + ' / ' + bytes(j.total));
-    if (j.rate) parts.push(bytes(j.rate) + '/s');
-    if (j.eta != null && j.pct != null) parts.push(j.eta < 60 ? t('under 1 min left') : t('about %s left', dur(j.eta)));
+    var parts = [[j.kind === 'rdx' ? rdxPhase(j.phase) : phaseLabel(j.phase), rdxShare]];   // [text, holds a name]
+    if (j.item && !rdxShare) parts.push([j.item, true]);   // dataset, share or cartridge
+    if (j.step && j.step[1] > 1) parts.push([t('%d of %d', j.step[0], j.step[1])]);
+    if (j.pct != null) parts.push([Math.floor(j.pct) + ' %']);
+    if (j.done != null && j.total) parts.push([bytes(j.done) + ' / ' + bytes(j.total)]);
+    if (j.rate) parts.push([bytes(j.rate) + '/s']);
+    if (j.eta != null && j.pct != null) parts.push([j.eta < 60 ? t('under 1 min left') : t('about %s left', dur(j.eta))]);
     var ind = j.pct == null;
+    // each part stays in one piece (the line broke inside "1,5 MB/s"), the line wraps between parts;
+    // a name may wrap inside (css: .is-name), a long one would stick out of a narrow tile
     return '<div class="shive-prog"><div class="shive-prog-bar' + (ind ? ' is-ind' : '') + '"><span' + (ind ? '' : ' style="width:' + Math.max(1, Math.min(100, j.pct)) + '%"') + '></span></div>' +
-      '<div class="shive-prog-text">' + esc(parts.join(' · ')) + '</div></div>';
+      '<div class="shive-prog-text">' + parts.map(function (p) { return '<span' + (p[1] ? ' class="is-name"' : '') + '>' + esc(p[0]) + '</span>'; }).join(' · ') + '</div></div>';
   }
   var prog = {
     jobs: [], subs: [], keys: null, timer: null,
@@ -91,8 +96,8 @@ var Shive = (function () {
       }).always(next);
     },
     fill: function () {
-      $('[data-prog-for]').each(function () {
-        var k = $(this).attr('data-prog-for');
+      $('[data-shive-prog]').each(function () {
+        var k = $(this).attr('data-shive-prog');
         $(this).html(prog.jobs.filter(function (j) { return (j.kind === 'rdx' ? 'rdx:' : 'sched:') + j.id === k; }).map(progHtml).join(''));
       });
     }
@@ -200,7 +205,7 @@ var Shive = (function () {
             return '<div class="shive-tile' + (cls ? ' is-' + cls : '') + '">' +
               '<div class="shive-tile-head"><span><b>' + esc(s.name) + '</b> <span class="shive-mono shive-hint">#' + id + '</span></span>' +
                 '<span>' + (s.enabled ? (stt === 'never' ? '<span class="shive-badge idle">' + esc(t('never run')) + '</span>' : badge(stt)) : badge('disabled')) + '</span></div>' +
-              '<div data-prog-for="sched:' + id + '"></div>' +
+              '<div data-shive-prog="sched:' + id + '"></div>' +
               '<div class="shive-tile-row"><span class="shive-hint">' + esc(t('Last run')) + '</span><span>' + (l ? esc(fmtIso(l.finished)) : esc(t('never'))) + '</span></div>' +
               '<div class="shive-tile-row"><span class="shive-hint">' + esc(t('When')) + '</span><span>' + esc(t(FREQ[s.frequency] || s.frequency)) + ' · <span class="shive-mono">' + esc(s.cron_expr) + '</span></span></div>' +
               '<div class="shive-tile-row"><span class="shive-hint">' + esc(t('Datasets')) + '</span><span>' + ds + '</span></div>' +
@@ -758,7 +763,7 @@ var Shive = (function () {
           var tr = function (k, v) { return '<div class="shive-tile-row"><span class="shive-hint">' + esc(k) + '</span><span>' + v + '</span></div>'; };
           h += '<div class="shive-tile' + (cls ? ' is-' + cls : '') + '"><div class="shive-tile-head"><span><b>' + esc(x.name || id) + '</b> <span class="shive-mono shive-hint">#' + esc(id) + '</span></span>' +
             (stt === 'never' ? '<span class="shive-badge idle">' + esc(t('never run')) + '</span>' : badge(stt)) + '</div>';
-          if (x.running) h += tr(t('Now'), esc(phaseLabel(x.running.phase))) + '<div data-prog-for="sched:' + esc(id) + '"></div>';
+          if (x.running) h += tr(t('Now'), esc(phaseLabel(x.running.phase))) + '<div data-shive-prog="sched:' + esc(id) + '"></div>';
           if (l) {
             h += tr(t('Finished'), esc(fmtIso(l.finished))) + tr(t('Snapshot'), '<span class="shive-mono">' + esc(l.snapshot || '–') + '</span>');
             $.each(l.sends || {}, function (k, v) { h += tr(t({ local: N('Local copy'), remote: N('Remote copy') }[k] || k), esc(t(v.status)) + (v.finished ? ' <span class="shive-hint">' + esc(fmtIso(v.finished)) + '</span>' : v.reason ? ' <span class="shive-hint">(' + esc(v.reason) + ')</span>' : '')); });
